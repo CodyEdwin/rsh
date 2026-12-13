@@ -46,7 +46,7 @@ class LanguageTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as d:
                 os.makedirs(os.path.join(d, ".config/rsh/rc.d"))
-                with open(os.path.join(d, ".config/rsh/reichrc.rsh"), "w") as f:
+                with open(os.path.join(d, ".rshrc"), "w") as f:
                     f.write("alias gs='git status'\n")
                     f.write("export RSH_TEST=ok\n")
                     f.write("prompt symbol '>>'\n")

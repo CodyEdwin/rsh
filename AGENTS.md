@@ -36,8 +36,8 @@ default Shell tab.
 - 0.1.0 — extracted from ReichArch's monolith into this package; `let`/`fn`/
   `if`/`for`/`while`, closures, interpolation, structured pipelines, prompt UI,
   highlighting, suggestions, completion, status toolbar.
-- 0.2.1 — canonical rc name is `reichrc.rsh` (`/etc/rsh/reichrc.rsh`,
-  `~/.config/rsh/reichrc.rsh`, `~/.reichrc.rsh`); `rc.rsh`/`.rshrc` legacy.
+- 0.2.2 — canonical rc is `~/.rshrc` (system `/etc/rsh/rshrc`, then
+  `~/.config/rsh/rc.d/*.rsh`); older names remain legacy fallbacks.
 - 0.2.0 — rc system (`/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh`, `rc.d/*.rsh`),
   `alias`/`unalias`, `export`/`unset`, `source`, live `prompt` settings, ANSI
   palette prompt so themes recolor it.
