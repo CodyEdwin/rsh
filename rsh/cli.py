@@ -13,7 +13,7 @@ def main(argv):
     ap.add_argument("script", nargs="?")
     a = ap.parse_args(argv[1:])
     if a.version:
-        print("reichsh %s (rsh)" % VERSION)
+        print("reichsh %s (rsh)" % lang.VERSION)
         return 0
     if a.command is not None:
         env = lang.make_global_env()
