@@ -9,12 +9,13 @@ from . import lang
 def load_config():
     cfg = {"segments": ["status", "user", "path", "git"],
            "show_time": True, "show_battery": True, "show_duration": True,
-           "editing_mode": "emacs"}
+           "symbol": "»", "editing_mode": "emacs"}
     try:
         import tomllib
         with open(lang.CONFIG_FILE, "rb") as f:
             data = tomllib.load(f).get("prompt", {})
         cfg.update({k: v for k, v in data.items() if k in cfg or k == "segments"})
+        cfg.update(lang.PROMPT)
     except Exception:
         pass
     return cfg
@@ -80,6 +81,7 @@ def short_path(p):
 
 def build_prompt(cfg):
     from prompt_toolkit.formatted_text import FormattedText
+    cfg = dict(cfg); cfg.update(lang.PROMPT)
     parts = []
     st = lang.LAST_STATUS
     if "status" in cfg["segments"] and st not in (0, None):
@@ -101,12 +103,13 @@ def build_prompt(cfg):
             parts.append(("class:sep", "  "))
     if cfg.get("show_duration") and lang.LAST_DURATION > 0.4:
         parts.append(("class:dur", "%.2fs  " % lang.LAST_DURATION))
-    parts.append(("class:prompt", " » "))
+    parts.append(("class:prompt", " " + cfg.get("symbol", "»") + " "))
     return FormattedText(parts)
 
 
 def build_rprompt(cfg):
     from prompt_toolkit.formatted_text import FormattedText
+    cfg = dict(cfg); cfg.update(lang.PROMPT)
     parts = []
     if cfg.get("show_time"):
         parts.append(("class:time", time.strftime("%H:%M")))

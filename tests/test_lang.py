@@ -36,6 +36,39 @@ class LanguageTests(unittest.TestCase):
     def test_quoted_semicolon(self):
         self.assertEqual(self.run_code('echo "a;b"'), "a;b\n")
 
+    def test_rc_files(self):
+        import os
+        import tempfile
+        old_home = os.environ.get("HOME")
+        old_aliases = dict(lang.ALIASES)
+        old_prompt = dict(lang.PROMPT)
+        old_rc = lang.RC_LOADED
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                os.makedirs(os.path.join(d, ".config/rsh/rc.d"))
+                with open(os.path.join(d, ".config/rsh/rc.rsh"), "w") as f:
+                    f.write("alias gs='git status'\n")
+                    f.write("export RSH_TEST=ok\n")
+                    f.write("prompt symbol '>>'\n")
+                with open(os.path.join(d, ".config/rsh/rc.d/10-more.rsh"), "w") as f:
+                    f.write("alias gd='git diff'\n")
+                os.environ["HOME"] = d
+                lang.RC_LOADED = False
+                env = lang.make_global_env()
+                lang.load_rc(env)
+                self.assertEqual(lang.ALIASES.get("gs"), "git status")
+                self.assertEqual(lang.ALIASES.get("gd"), "git diff")
+                self.assertEqual(os.environ.get("RSH_TEST"), "ok")
+                self.assertEqual(lang.PROMPT.get("symbol"), ">>")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            lang.ALIASES.clear(); lang.ALIASES.update(old_aliases)
+            lang.PROMPT.clear(); lang.PROMPT.update(old_prompt)
+            lang.RC_LOADED = old_rc
+
 
 if __name__ == "__main__":
     unittest.main()

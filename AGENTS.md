@@ -36,10 +36,14 @@ default Shell tab.
 - 0.1.0 — extracted from ReichArch's monolith into this package; `let`/`fn`/
   `if`/`for`/`while`, closures, interpolation, structured pipelines, prompt UI,
   highlighting, suggestions, completion, status toolbar.
+- 0.2.0 — rc system (`/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh`, `rc.d/*.rsh`),
+  `alias`/`unalias`, `export`/`unset`, `source`, live `prompt` settings, ANSI
+  palette prompt so themes recolor it.
 
 ## Roadmap
 
 1. v1: own parser/executor (no bash backend), job control, `&&`/`||`, globbing.
+   Also: project-local `.rshrc`, prompt themes/config in rsh itself.
 2. Split `lang.py` into `lexer.py`, `parser.py`, `interp.py`, `builtins.py`.
 3. ble.sh-class extras: region ops, selection menus, transient prompt, themes.
 4. Make `reichsh` the default Shell tab in ReichArch and port `rls` aliases.

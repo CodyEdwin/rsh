@@ -1,5 +1,16 @@
 # Changelog — rsh
 
+## 0.2.0 — 2026-12-13
+
+- rc system: `/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh`, `~/.rshrc`,
+  `~/.config/rsh/rc.d/*.rsh` (interactive shells only).
+- Builtins: `alias`, `unalias`, `export`, `unset`, `source`, `prompt`.
+- `prompt` supports segments, time/battery/duration toggles and a custom
+  symbol; changes apply live.
+- Alias values with spaces are parsed correctly (`alias gs='git status'`).
+- Prompt styles use ANSI palette indexes so the prompt follows the terminal
+  theme (including base16).
+
 ## 0.1.0 — 2026-12-13
 
 - Extracted the ReichArch shell monolith into a modular package.

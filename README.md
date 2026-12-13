@@ -50,6 +50,30 @@ ls -la /etc | where { |l| "os-release" in l } | each { |l| print(l) }
 Flags in external commands are passed through; `^cmd` forces the external
 binary even if a same-named builtin exists.
 
+## Configuration (rc files)
+
+rsh reads, in order:
+
+1. `/etc/rsh/rc.rsh`
+2. `~/.config/rsh/rc.rsh`
+3. `~/.rshrc`
+4. `~/.config/rsh/rc.d/*.rsh` (sorted)
+
+They are normal rsh scripts:
+
+```rsh
+alias gs='git status'
+alias ll='rls -l'
+export EDITOR=vim
+prompt segments status user path git
+prompt battery off
+prompt symbol 'λ'
+```
+
+`alias`/`unalias`, `export`/`unset`, `source FILE` and `prompt` are builtins.
+Prompt changes apply live; rc files load only for interactive shells
+(`rsh -c` and scripts stay clean).
+
 ## Architecture
 
 ```

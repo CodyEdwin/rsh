@@ -39,6 +39,8 @@ def repl():
 
     lang.INTERACTIVE = True
     env = lang.make_global_env()
+    lang.load_rc(env)
+    cfg.update(lang.PROMPT)
     buffer = ""
     while True:
         try:

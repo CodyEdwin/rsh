@@ -12,6 +12,7 @@ Run a script:   rsh file.rsh      rsh -c 'print("hi")'
 Interactive:    reichsh
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -21,9 +22,10 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 INTERACTIVE = False
 ALIASES = {"ls": "rls", "ll": "rls -l", "la": "rls -la", "lt": "rls --tree"}
+PROMPT = {}
 try:
     HOSTNAME = open("/etc/hostname", encoding="utf-8").read().strip() or socket.gethostname()
 except Exception:
@@ -805,12 +807,97 @@ def bi_help(args, blocks, inp, env):
     return None
 
 
+
+def bi_alias(args, blocks, inp, env):
+    """alias name='command' — define an interactive alias."""
+    if not args:
+        for k in sorted(ALIASES):
+            print("alias %s='%s'" % (k, ALIASES[k]))
+        return None
+    for item in args:
+        if "=" not in item:
+            continue
+        name, value = item.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        ALIASES[name.strip()] = value
+    return None
+
+
+def bi_unalias(args, blocks, inp, env):
+    for name in args:
+        ALIASES.pop(name, None)
+    return None
+
+
+def bi_export(args, blocks, inp, env):
+    """export NAME=value — persist in the process environment."""
+    for item in args:
+        if "=" not in item:
+            continue
+        name, value = item.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        os.environ[name.strip()] = value
+        env.let(name.strip(), value)
+    return None
+
+
+def bi_unset(args, blocks, inp, env):
+    for name in args:
+        os.environ.pop(name, None)
+        env.vars.pop(name, None)
+    return None
+
+
+def bi_source(args, blocks, inp, env):
+    """source FILE — evaluate another rsh file in the current environment."""
+    for name in args:
+        path = os.path.expanduser(name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                run_source(f.read(), env)
+        except OSError as exc:
+            raise RaError("source: %s" % exc)
+    return None
+
+
+def bi_prompt(args, blocks, inp, env):
+    """prompt [show|segments ...|time on|off|battery on|off|duration on|off|symbol TEXT]"""
+    if not args or args[0] == "show":
+        print(json.dumps(PROMPT, indent=2))
+        return None
+    what = args[0]
+    if what == "segments":
+        if len(args) > 1:
+            PROMPT["segments"] = list(args[1:])
+        else:
+            print(" ".join(PROMPT.get("segments", [])))
+    elif what in ("time", "battery", "duration"):
+        key = "show_" + what
+        if len(args) > 1:
+            PROMPT[key] = args[1].lower() not in ("0", "off", "false", "no")
+        else:
+            print("%s: %s" % (what, "on" if PROMPT.get(key, True) else "off"))
+    elif what == "symbol":
+        if len(args) > 1:
+            PROMPT["symbol"] = " ".join(args[1:])
+        else:
+            print(PROMPT.get("symbol", "\u00bb"))
+    else:
+        raise RaError("prompt: unknown setting %r" % what)
+    return None
+
 BUILTINS = {
     "print": bi_print, "echo": bi_print, "cd": bi_cd, "pwd": bi_pwd,
     "env": bi_env, "len": bi_len, "first": bi_first, "last": bi_last,
     "take": bi_take, "skip": bi_skip, "where": bi_where, "each": bi_each,
     "map": bi_map, "sort": bi_sort, "json": bi_json, "open": bi_open,
-    "save": bi_save, "help": bi_help,
+    "save": bi_save, "help": bi_help, "alias": bi_alias, "unalias": bi_unalias,
+    "export": bi_export, "unset": bi_unset, "source": bi_source,
+    "prompt": bi_prompt,
 }
 
 HELP_TEXT = """rsh quick reference
@@ -828,7 +915,10 @@ Builtins: """ + ", ".join(sorted(BUILTINS))
 def parse_segment(seg):
     seg, blocks = extract_blocks(seg)
     try:
-        words = shlex.split(seg, posix=False)
+        first = seg.strip().split(None, 1)[0] if seg.strip() else ""
+        # alias/export values may contain spaces inside quotes; let shlex group
+        # and unquote them. Other commands keep quotes for interpolation.
+        words = shlex.split(seg, posix=(first in ("alias", "export")))
     except ValueError as exc:
         raise RaError("parse error: %s" % exc)
     redir = {}
@@ -952,6 +1042,33 @@ def balanced(src):
             depth -= 1
     return depth <= 0
 
+
+
+# ---- rc system ---------------------------------------------------------
+RC_LOADED = False
+
+
+def load_rc(env):
+    """Source the rsh rc files once, in bash-like order."""
+    global RC_LOADED
+    if RC_LOADED:
+        return
+    RC_LOADED = True
+    home = os.path.expanduser("~")
+    files = [
+        "/etc/rsh/rc.rsh",
+        os.path.join(home, ".config/rsh/rc.rsh"),
+        os.path.join(home, ".rshrc"),
+    ]
+    files += sorted(glob.glob(os.path.join(home, ".config/rsh/rc.d", "*.rsh")))
+    for path in files:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                run_source(f.read(), env)
+        except (OSError, RaError) as exc:
+            print("rsh: %s: %s" % (path, exc), file=sys.stderr)
 
 def run_source(src, env):
     result = None
