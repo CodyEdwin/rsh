@@ -123,15 +123,19 @@ def build_rprompt(cfg):
 
 def make_style():
     from prompt_toolkit.styles import Style
+    # ANSI palette indexes: the prompt follows the terminal theme, including
+    # every base16 scheme selected in the ReichArch app.
     return Style.from_dict({
-        "user": "bold #7aa2f7", "host": "#565f89", "path": "bold #9ece6a",
-        "git-clean": "#9ece6a", "git-dirty": "#e0af68", "err": "bold #f7768e",
-        "dur": "#bb9af7", "time": "#565f89", "battery": "#9ece6a",
-        "battery-low": "bold #f7768e", "sep": "#3b4261", "prompt": "bold #bb9af7",
-        "toolbar": "#565f89", "bottom-toolbar": "bg:#16161e #565f89",
-        "command": "bold #7aa2f7", "keyword": "bold #bb9af7",
-        "string": "#9ece6a", "number": "#ff9e64", "comment": "#565f89",
-        "var": "#7dcfff", "op": "#89ddff",
+        "user": "bold ansibrightblue", "host": "ansibrightblack",
+        "path": "bold ansigreen", "git-clean": "ansigreen",
+        "git-dirty": "ansiyellow", "err": "bold ansired", "dur": "ansimagenta",
+        "time": "ansibrightblack", "battery": "ansigreen",
+        "battery-low": "bold ansired", "sep": "ansibrightblack",
+        "prompt": "bold ansimagenta", "toolbar": "ansibrightblack",
+        "bottom-toolbar": "noreverse ansibrightblack",
+        "command": "bold ansiblue", "keyword": "bold ansimagenta",
+        "string": "ansigreen", "number": "ansiyellow",
+        "comment": "ansibrightblack", "var": "ansicyan", "op": "ansicyan",
     })
 
 
