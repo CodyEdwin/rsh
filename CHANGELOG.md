@@ -1,5 +1,11 @@
 # Changelog — rsh
 
+## 0.2.1 — 2026-12-13
+
+- Canonical rc file is **`reichrc.rsh`**: `/etc/rsh/reichrc.rsh`,
+  `~/.config/rsh/reichrc.rsh`, `~/.reichrc.rsh`. `rc.rsh` and `~/.rshrc` keep
+  working as legacy fallbacks.
+
 ## 0.2.0 — 2026-12-13
 
 - rc system: `/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh`, `~/.rshrc`,

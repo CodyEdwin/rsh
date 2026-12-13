@@ -54,10 +54,12 @@ binary even if a same-named builtin exists.
 
 rsh reads, in order:
 
-1. `/etc/rsh/rc.rsh`
-2. `~/.config/rsh/rc.rsh`
-3. `~/.rshrc`
+1. `/etc/rsh/reichrc.rsh`
+2. `~/.config/rsh/reichrc.rsh`
+3. `~/.reichrc.rsh`
 4. `~/.config/rsh/rc.d/*.rsh` (sorted)
+
+(`rc.rsh` and `~/.rshrc` are still read as legacy fallbacks.)
 
 They are normal rsh scripts:
 

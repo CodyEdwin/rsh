@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 INTERACTIVE = False
 ALIASES = {"ls": "rls", "ll": "rls -l", "la": "rls -la", "lt": "rls --tree"}
 PROMPT = {}
@@ -1056,6 +1056,10 @@ def load_rc(env):
     RC_LOADED = True
     home = os.path.expanduser("~")
     files = [
+        "/etc/rsh/reichrc.rsh",
+        os.path.join(home, ".config/rsh/reichrc.rsh"),
+        os.path.join(home, ".reichrc.rsh"),
+        # legacy names
         "/etc/rsh/rc.rsh",
         os.path.join(home, ".config/rsh/rc.rsh"),
         os.path.join(home, ".rshrc"),
