@@ -54,3 +54,7 @@ default Shell tab.
 
 Bump `VERSION` in `rsh/lang.py`, add a CHANGELOG entry, tag `vX.Y.Z`, and sync
 `app/src/main/assets/bootstrap/reichsh` in ReichArch.
+
+## Language policy
+
+- **JVM/Android code: Java only. Never Kotlin.**
