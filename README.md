@@ -290,7 +290,7 @@ the next prompt; rc files can use the same syntax):
 | `prompt battery on\|off` | toggle | battery segment |
 | `prompt duration on\|off` | toggle | command duration segment |
 | `prompt transient on\|off` | toggle | collapse previous prompts to just the symbol after submitting |
-| `prompt instant on\|off` | toggle | paint cached/empty prompt immediately; async facts fill in |
+| `prompt instant on\|off` | toggle | accepted for config compatibility; prompts are always painted immediately and async facts fill in, so the toggle is informational |
 | `prompt duration-min SECS` | number ≥ 0 | threshold for showing duration (default 0.4 s) |
 
 Segments: `status` (only non-zero, e.g. `✘ 130`), `exit` (always shows status),

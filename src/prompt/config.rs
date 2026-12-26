@@ -86,7 +86,9 @@ pub struct PromptConfig {
     pub glyphs: Glyphs,
     /// Collapse previous prompts to a single symbol once a command is accepted.
     pub transient: bool,
-    /// Print the last prompt immediately at startup, before rc files load.
+    /// Accepted for p10k-style configuration compatibility and shown by
+    /// `prompt show`. Prompts are always painted immediately and slow facts
+    /// fill in asynchronously, so this flag is currently informational.
     pub instant: bool,
     /// Minimum duration (seconds) before the automatic duration segment shows.
     pub duration_min: f64,

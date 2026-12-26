@@ -50,11 +50,44 @@ pub fn history_path() -> PathBuf {
     home.join(".local/share/reichsh/history")
 }
 
+/// Create the history file with private (0600) permissions, or tighten an
+/// existing regular file, before reedline opens it. History can contain
+/// secrets typed as command arguments and must not be world-readable.
+fn secure_history_file(path: &std::path::Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let private = || std::fs::Permissions::from_mode(0o600);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let _ = std::fs::set_permissions(path, private());
+        }
+        Ok(_) => {
+            // Symlink or directory: leave it alone; reedline will either use
+            // it as configured or fail and fall back to in-memory history.
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::set_permissions(path, private());
+                }
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+}
+
 fn load_history() -> Box<dyn reedline::History> {
     let path = history_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    secure_history_file(&path);
     match FileBackedHistory::with_file(100_000, path) {
         Ok(h) => Box::new(h),
         Err(_) => Box::new(FileBackedHistory::default()),
@@ -254,6 +287,28 @@ mod tests {
         } else {
             assert!(p.ends_with(".local/share/reichsh/history"));
         }
+    }
+
+    #[test]
+    fn history_file_is_created_and_tightened_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/history");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        secure_history_file(&path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "new history file must be private");
+
+        // An existing loose file is tightened on the next start.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        secure_history_file(&path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing history file must be tightened");
+
+        // Calling it twice on an existing private file is a no-op.
+        secure_history_file(&path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

@@ -82,6 +82,8 @@ end of the same binary (installed as an `rsh` symlink).
   in `~/.rshrc` as `prompt ...` commands.
 - Interactive prompts use the same rc file order as 0.2.x; legacy filenames
   remain fallbacks.
+- The interactive history file is created (and, if needed, tightened) with
+  `0600` permissions, because command history can contain secrets.
 
 ### Removed
 
