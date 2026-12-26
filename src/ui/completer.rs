@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -316,6 +316,267 @@ fn word_start(line: &str, pos: usize) -> usize {
     start
 }
 
+/// What kind of word the cursor is currently completing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Slot<'a> {
+    /// A command name is expected. After wrappers such as `sudo`, only
+    /// external executables from PATH make sense (`external_only`).
+    Command { external_only: bool },
+    /// An argument of `command` is expected (used for git completion).
+    Argument {
+        command: &'a str,
+        args: Vec<&'a str>,
+    },
+    /// An option argument or a wrapper positional (e.g. `timeout` duration)
+    /// is being typed; command suggestions would be wrong here.
+    None,
+}
+
+/// Options of a command wrapper that consume the following word.
+struct WrapperSpec {
+    opts_with_arg: &'static [&'static str],
+    /// Positional arguments before the wrapped command (e.g. `timeout DURATION`).
+    skip_positionals: usize,
+}
+
+fn wrapper_spec(name: &str) -> Option<WrapperSpec> {
+    let (opts_with_arg, skip_positionals): (&'static [&'static str], usize) = match name {
+        "sudo" | "run0" => (
+            &[
+                "-u",
+                "--user",
+                "-g",
+                "--group",
+                "-C",
+                "--close-from",
+                "-D",
+                "--chdir",
+                "-h",
+                "--host",
+                "-p",
+                "--prompt",
+                "-r",
+                "--role",
+                "-t",
+                "--type",
+                "-T",
+                "--command-timeout",
+                "-U",
+                "--other-user",
+                "-R",
+                "--chroot",
+                "--setenv",
+                "--nice",
+                "-a",
+                "-c",
+            ],
+            0,
+        ),
+        "doas" => (&["-u", "-C"], 0),
+        "env" => (
+            &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+            0,
+        ),
+        "pkexec" => (&["--user"], 0),
+        "command" | "exec" => (&["-a"], 0),
+        "nohup" | "setsid" => (&[], 0),
+        "nice" => (&["-n", "--adjustment"], 0),
+        "ionice" => (
+            &[
+                "-c",
+                "--class",
+                "-n",
+                "--classdata",
+                "-p",
+                "--pid",
+                "-P",
+                "--pgid",
+                "-u",
+                "--uid",
+            ],
+            0,
+        ),
+        "time" => (&["-o", "--output", "-f", "--format"], 0),
+        "timeout" => (&["-s", "--signal", "-k", "--kill-after"], 1),
+        "stdbuf" => (&["-i", "--input", "-o", "--output", "-e", "--error"], 0),
+        "watch" => (&["-n", "--interval"], 0),
+        "xargs" => (
+            &[
+                "-a",
+                "--arg-file",
+                "-d",
+                "--delimiter",
+                "-E",
+                "--eof",
+                "-I",
+                "--replace",
+                "-L",
+                "--max-lines",
+                "-n",
+                "--max-args",
+                "-P",
+                "--max-procs",
+                "-s",
+                "--max-chars",
+            ],
+            0,
+        ),
+        "strace" => (
+            &[
+                "-e", "-o", "-p", "-s", "-u", "-E", "-I", "-a", "-b", "-P", "-S", "-X",
+            ],
+            0,
+        ),
+        _ => return None,
+    };
+    Some(WrapperSpec {
+        opts_with_arg,
+        skip_positionals,
+    })
+}
+
+fn base_name(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+fn is_assignment(token: &str) -> bool {
+    let Some(eq) = token.find('=') else {
+        return false;
+    };
+    if eq == 0 {
+        return false;
+    }
+    let name = &token[..eq];
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_option(token: &str) -> bool {
+    token.starts_with('-') && token.len() > 1
+}
+
+fn option_needs_next_arg(spec: &WrapperSpec, token: &str) -> bool {
+    if token.starts_with("--") && token.contains('=') {
+        return false;
+    }
+    spec.opts_with_arg.contains(&token)
+}
+
+/// Return the part of the line after the last top-level command separator
+/// (`|`, `;`, `&`, newline). Quotes and bracket groups are skipped.
+fn current_segment(before: &str) -> &str {
+    let bytes = before.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut depth = 0i32;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => i += 2,
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b')' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'|' | b';' | b'&' | b'\n' if depth <= 0 => {
+                last = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    &before[last..]
+}
+
+/// Resolve whether the current word starts a command (possibly after
+/// wrappers such as `sudo`, `doas`, `env`, `command`, `nohup`, `nice`,
+/// `timeout`, `xargs`, …), or is an argument of an already-resolved command.
+fn resolve_slot<'a>(tokens: &[&'a str]) -> Slot<'a> {
+    let mut i = 0usize;
+    let mut external_only = false;
+    loop {
+        while i < tokens.len() && is_assignment(tokens[i]) {
+            i += 1;
+        }
+        if i >= tokens.len() {
+            return Slot::Command { external_only };
+        }
+        let base = base_name(tokens[i]);
+        let Some(spec) = wrapper_spec(base) else {
+            return Slot::Argument {
+                command: base,
+                args: tokens[i + 1..].to_vec(),
+            };
+        };
+        external_only = true;
+        i += 1;
+        let mut options_open = true;
+        let mut skip_positionals = spec.skip_positionals;
+        while i < tokens.len() {
+            let token = tokens[i];
+            if is_assignment(token) {
+                i += 1;
+                continue;
+            }
+            if options_open {
+                if token == "--" {
+                    options_open = false;
+                    i += 1;
+                    continue;
+                }
+                if is_option(token) {
+                    if option_needs_next_arg(&spec, token) {
+                        if i + 1 >= tokens.len() {
+                            // The word being typed is this option's argument.
+                            return Slot::None;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                options_open = false;
+            }
+            if skip_positionals > 0 {
+                skip_positionals -= 1;
+                i += 1;
+                continue;
+            }
+            // tokens[i] is the wrapped command; resolve it on the next loop.
+            break;
+        }
+        if i >= tokens.len() {
+            if skip_positionals > 0 {
+                // e.g. `timeout <TAB>`: the word is the duration, not a command.
+                return Slot::None;
+            }
+            return Slot::Command { external_only };
+        }
+    }
+}
+
 impl Completer for RshCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         let mut pos = pos.min(line.len());
@@ -328,19 +589,44 @@ impl Completer for RshCompleter {
 
         let suggestions = if word.starts_with('$') {
             self.complete_variable(word, start, pos)
-        } else if at_command_position(before)
-            && !word.contains('/')
-            && !word.starts_with('.')
-            && !word.starts_with('~')
-            && !word.starts_with('-')
-        {
-            self.complete_command(word, start, pos)
-        } else if word.starts_with('-') {
-            Vec::new()
-        } else if let Some(s) = self.complete_git(before, word, start, pos) {
-            s
         } else {
-            self.complete_path(word, start, pos, line, start)
+            let slot = if at_command_position(before) {
+                Slot::Command {
+                    external_only: false,
+                }
+            } else {
+                let segment = current_segment(before);
+                let tokens: Vec<&str> = segment.split_whitespace().collect();
+                if tokens.is_empty() {
+                    Slot::Command {
+                        external_only: false,
+                    }
+                } else {
+                    resolve_slot(&tokens)
+                }
+            };
+            match slot {
+                Slot::Command { external_only } => {
+                    if word.contains('/') || word.starts_with('.') || word.starts_with('~') {
+                        self.complete_path(word, start, pos, line, start)
+                    } else if word.starts_with('-') {
+                        Vec::new()
+                    } else {
+                        self.complete_command(word, start, pos, !external_only)
+                    }
+                }
+                Slot::Argument { command, args } => {
+                    if word.starts_with('-') {
+                        Vec::new()
+                    } else if let Some(s) = self.complete_git_for(command, &args, word, start, pos)
+                    {
+                        s
+                    } else {
+                        self.complete_path(word, start, pos, line, start)
+                    }
+                }
+                Slot::None => Vec::new(),
+            }
         };
         CompletionResult::fresh(Arc::from(suggestions.into_boxed_slice()))
     }
@@ -376,29 +662,40 @@ impl RshCompleter {
             .collect()
     }
 
-    fn complete_command(&mut self, word: &str, start: usize, pos: usize) -> Vec<Suggestion> {
+    fn complete_command(
+        &mut self,
+        word: &str,
+        start: usize,
+        pos: usize,
+        include_shell_names: bool,
+    ) -> Vec<Suggestion> {
         let ctx = self.context_snapshot();
         // (group priority, name, description)
         let mut all: Vec<(u8, String, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for b in COMMAND_BUILTINS {
-            if seen.insert((*b).to_string()) {
-                all.push((0, (*b).to_string(), "builtin".into()));
+        // Shell builtins, keywords, aliases and functions only make sense at
+        // the top level; wrappers such as `sudo`, `env` or `xargs` execute
+        // external programs, so only PATH commands are offered for them.
+        if include_shell_names {
+            for b in COMMAND_BUILTINS {
+                if seen.insert((*b).to_string()) {
+                    all.push((0, (*b).to_string(), "builtin".into()));
+                }
             }
-        }
-        for k in KEYWORDS {
-            if seen.insert((*k).to_string()) {
-                all.push((0, (*k).to_string(), "keyword".into()));
+            for k in KEYWORDS {
+                if seen.insert((*k).to_string()) {
+                    all.push((0, (*k).to_string(), "keyword".into()));
+                }
             }
-        }
-        for (name, value) in &ctx.aliases {
-            if seen.insert(name.clone()) {
-                all.push((0, name.clone(), format!("alias → {value}")));
+            for (name, value) in &ctx.aliases {
+                if seen.insert(name.clone()) {
+                    all.push((0, name.clone(), format!("alias → {value}")));
+                }
             }
-        }
-        for f in &ctx.functions {
-            if seen.insert(f.clone()) {
-                all.push((0, f.clone(), "function".into()));
+            for f in &ctx.functions {
+                if seen.insert(f.clone()) {
+                    all.push((0, f.clone(), "function".into()));
+                }
             }
         }
         for (name, dir) in self.path_commands() {
@@ -424,23 +721,18 @@ impl RshCompleter {
             .collect()
     }
 
-    fn complete_git(
+    fn complete_git_for(
         &mut self,
-        before: &str,
+        command: &str,
+        args: &[&str],
         word: &str,
         start: usize,
         pos: usize,
     ) -> Option<Vec<Suggestion>> {
-        let tokens: Vec<&str> = before.split_whitespace().collect();
-        let cmd = tokens.first()?;
-        let cmd_name = Path::new(cmd)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if cmd_name != "git" {
+        if command != "git" {
             return None;
         }
-        if tokens.len() == 1 {
+        if args.is_empty() {
             // Completing the git subcommand.
             let mut ranked: Vec<((u8, usize), &str)> = GIT_SUBCOMMANDS
                 .iter()
@@ -456,7 +748,7 @@ impl RshCompleter {
                     .collect(),
             );
         }
-        let sub = tokens.get(1).copied().unwrap_or("");
+        let sub = args.first().copied().unwrap_or("");
         if !GIT_BRANCH_COMMANDS.contains(&sub) || word.starts_with('-') {
             return None;
         }
@@ -580,6 +872,7 @@ mod tests {
                 ("cargo".into(), "/usr/bin".into()),
                 ("git".into(), "/usr/bin".into()),
                 ("grep".into(), "/usr/bin".into()),
+                ("pacman".into(), "/usr/bin".into()),
                 ("weird;cmd".into(), "/bin".into()),
             ],
         )
@@ -648,6 +941,74 @@ mod tests {
                 "unquoted metacharacter completion: {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn completes_commands_after_sudo_and_other_wrappers() {
+        let mut c = completer(&[("gs", "git status")], &["greet"]);
+        // `sudo pac<Tab>` offers pacman, including through sudo options,
+        // assignments, options-with-values and nested wrappers.
+        for line in [
+            "sudo pac",
+            "sudo -E pac",
+            "sudo -u root pac",
+            "sudo --user root pac",
+            "sudo --user=root pac",
+            "sudo -n -E pac",
+            "sudo FOO=bar pac",
+            "sudo -- pac",
+            "doas pac",
+            "doas -u root pac",
+            "env pac",
+            "env FOO=bar pac",
+            "env -u FOO pac",
+            "command pac",
+            "exec pac",
+            "nohup pac",
+            "nice pac",
+            "nice -n 5 pac",
+            "timeout 5 pac",
+            "timeout -s KILL 5 pac",
+            "stdbuf -oL pac",
+            "setsid pac",
+            "watch -n 1 pac",
+            "xargs -n 1 pac",
+            "pkexec pac",
+            "sudo -E env FOO=1 pac",
+        ] {
+            let vals = values(c.complete(line, line.len()));
+            assert!(
+                vals.contains(&"pacman".to_string()),
+                "missing pacman after {line:?}: {vals:?}"
+            );
+        }
+
+        // Shell-only names (builtins, aliases, functions) are not valid after
+        // wrappers that execute external programs.
+        let plain = values(c.complete("ec", 2));
+        assert!(plain.contains(&"echo".to_string()), "{plain:?}");
+        for line in ["sudo ec", "env ec", "command ec", "xargs ec"] {
+            let vals = values(c.complete(line, line.len()));
+            assert!(
+                !vals.contains(&"echo".to_string()),
+                "builtin offered after wrapper in {line:?}: {vals:?}"
+            );
+        }
+
+        // Option values and the timeout duration are not command positions.
+        for line in ["sudo -u ro", "sudo --user ro", "timeout 5", "nice -n"] {
+            let vals = values(c.complete(line, line.len()));
+            assert!(
+                vals.is_empty(),
+                "unexpected suggestions for {line:?}: {vals:?}"
+            );
+        }
+
+        // A command after a pipe is still a normal command position, even
+        // after a preceding wrapper.
+        let line = "echo hi | sudo pac";
+        let vals = values(c.complete(line, line.len()));
+        assert!(vals.contains(&"pacman".to_string()), "{vals:?}");
     }
 
     #[test]
@@ -769,6 +1130,13 @@ mod tests {
         let vals = values(c.complete(line, line.len()));
         assert_eq!(vals, vec!["feature-one", "feature-two"]);
         let line = "git checkout feature-t";
+        let vals = values(c.complete(line, line.len()));
+        assert_eq!(vals, vec!["feature-two"]);
+        // Branch completion also works through command wrappers.
+        let line = "sudo -E git checkout feature-";
+        let vals = values(c.complete(line, line.len()));
+        assert_eq!(vals, vec!["feature-one", "feature-two"]);
+        let line = "sudo -u root git checkout feature-t";
         let vals = values(c.complete(line, line.len()));
         assert_eq!(vals, vec!["feature-two"]);
     }

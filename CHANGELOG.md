@@ -3,6 +3,34 @@
 All notable user-visible changes are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.2.0 — 2026-12-26
+
+- **Completion after command wrappers:** typing a command after `sudo` now
+  shows the completion popup with matching external commands (e.g.
+  `sudo pac…` → `pacman`). The same works through `doas`, `env`,
+  `command`, `exec`, `nohup`, `nice`, `ionice`, `time`, `timeout`,
+  `stdbuf`, `setsid`, `watch`, `xargs`, `pkexec`, `strace`, `run0`, and
+  nested combinations such as `sudo -E env FOO=1 git checkout fe…`. Wrapper
+  option values and the `timeout` duration are not treated as command
+  positions, shell builtins/aliases/functions are not offered after
+  external-only wrappers, and git branch completion follows resolved commands.
+- **Login/interactive environment preservation:** when started as a login
+  shell (`argv[0]` `-rsh`, `-l`/`--login`, `-lc`) or as any interactive shell,
+  rsh runs the system bash's normal login + interactive profile startup once
+  (detached helper with a 4 s timeout), captures the exported environment, and
+  imports variables such as `PATH` and `JAVA_HOME` from `/etc/profile`,
+  `~/.bash_profile` and `~/.bashrc` before loading rsh rc files. This keeps a
+  desktop/GUI terminal (often a non-login shell) and TTY/SSH logins working
+  after switching the default shell, without rsh having to parse bash syntax.
+  If bash is missing, a profile exits/fails, or startup times out, rsh silently
+  keeps the inherited environment and continues. A marker variable prevents
+  nested rsh processes from running the helper again. Non-interactive `-c` and
+  script runs do not run the helper and stay around 1 ms. Interactive first
+  prompt latency is now ~21 ms (including the profile import).
+- README updated with default/login-shell setup, environment-preservation
+  behaviour and recovery instructions; unit, CLI and PTY tests added for
+  wrapper completion and profile import (including failure fallback).
+
 ## 1.1.0 — 2026-12-25
 
 - **Complete while typing:** a completion popup now appears automatically while

@@ -22,7 +22,9 @@ execution backend for ordinary commands.
   can notice and `README.md` for syntax, flags, prompt settings or builtins.
 - **No Python and no bash in the command path.** Tests and tooling scripts are
   POSIX sh or Rust. External commands are resolved and spawned directly. Bash
-  may only be invoked when the user explicitly asks for it.
+  may only be invoked when explicitly requested, for `.sh` scripts, or by the
+  startup-only environment bridge in `src/login.rs` (login/interactive shells;
+  detached helper with a timeout, never used to execute user commands).
 - **Keep layers separate.** `src/lang/` (syntax tree, lexer, parser, values,
   evaluator, builtins) and `src/exec/` (expansion, processes, jobs) must not
   import `src/ui/` or reedline. `src/prompt/render.rs` stays pure (inputs come
@@ -46,7 +48,11 @@ execution backend for ordinary commands.
 ## Structure
 
 - `src/main.rs` — thin entry point.
-- `src/cli.rs` — argument parsing and `-c` / script / stdin / interactive modes.
+- `src/cli.rs` — argument parsing and `-c` / script / stdin / interactive modes,
+  login-shell flags (`-l`, `-lc`, argv[0] `-rsh`).
+- `src/login.rs` — one-time import of exported environment from bash login +
+  interactive profiles for login/interactive shells (detached helper, timeout,
+  marker to skip nested shells; silently keeps inherited env on failure).
 - `src/rc.rs` — interactive rc loading (`/etc/rsh/rshrc`, `~/.rshrc`, legacy
   names, `~/.config/rsh/rc.d/*.rsh`).
 - `src/shell.rs` — `Shell` state: environment, aliases, status, jobs, prompt

@@ -20,8 +20,10 @@ rsh                 # interactive reichsh
   over values as well as processes.
 - **Native execution** — external commands are resolved against `PATH` and
   spawned directly (`fork`/`exec`). Pure external pipelines are real OS
-  pipelines with `O_CLOEXEC` pipes and process-group job control. Bash is only
-  used when you explicitly run `bash` or a `.sh` script.
+  pipelines with `O_CLOEXEC` pipes and process-group job control. Bash is not
+  used to execute commands; it is only invoked explicitly, for `.sh` scripts,
+  and by the login/interactive environment bridge that imports exported
+  variables from existing bash/POSIX profile scripts.
 - **ble.sh-class line editor** — built on [reedline](https://github.com/nushell/reedline):
   syntax highlighting, inline history autosuggestions, an auto-popup completion
   menu that appears as you type (commands, builtins, keywords, aliases,
@@ -43,12 +45,12 @@ Measured on the development machine (release build, see [Benchmarks](#benchmarks
 
 | Metric | Result |
 | --- | --- |
-| `rsh -c exit` startup | median 1.11 ms, p95 1.94 ms |
-| Interactive first prompt (empty dir) | median 10.85 ms, p95 12.73 ms |
-| Interactive first prompt with aliases/rc/powerline config | median 10.86 ms, p95 12.20 ms |
+| `rsh -c exit` startup | median 1.03 ms, p95 1.11 ms |
+| Interactive first prompt (empty dir, includes profile-env import) | median 20.96 ms, p95 21.03 ms |
+| Interactive first prompt with aliases/rc/powerline config | median 20.96 ms, p95 21.45 ms |
 | Slow `git` shim (1.5 s): first prompt | under 0.9 s (prompt paints before git returns) |
 | Slow `git` shim: typing a command while git is blocked | under 0.8 s; branch appears via live repaint |
-| Release binary | 1.8 MB, stripped |
+| Release binary | 1.9 MB, stripped |
 
 ## Installation
 
@@ -78,6 +80,45 @@ makepkg -si                  # uses PKGBUILD in this repository
 
 The package installs `/usr/bin/rsh` and the `/usr/bin/reichsh` symlink. It has
 no Python dependency.
+
+### Using rsh as a login/default shell
+
+rsh accepts login-shell invocation styles (`argv[0]` starting with `-`, or
+`-l` / `--login` / `-lc CODE`). Install it system-wide, add the path to
+`/etc/shells`, and point your user account at it:
+
+```sh
+sudo ./install.sh
+grep -qx /usr/local/bin/rsh /etc/shells || echo /usr/local/bin/rsh | sudo tee -a /etc/shells
+sudo usermod -s /usr/local/bin/rsh "$USER"
+```
+
+**Your existing environment is preserved.** Login shells and interactive
+sessions import the exported environment produced by the system bash's normal
+login + interactive startup (`/etc/profile`, `~/.bash_profile`, `~/.bashrc`),
+so `PATH`, `JAVA_HOME`, toolchain locations and locale variables keep working
+even though rsh does not parse bash syntax itself. The helper runs detached
+from the terminal with a 4-second timeout; if bash is missing, a profile fails,
+or it times out, rsh silently keeps the inherited environment and continues.
+Non-interactive `rsh -c` and script runs do not run the helper and stay around
+1 ms. Nested rsh processes in the same session skip the import via an internal
+marker variable.
+
+rsh's own aliases, prompt settings and startup customisations belong in
+`~/.rshrc` (rc order: `/etc/rsh/rshrc`, `~/.rshrc`, legacy names, then
+`~/.config/rsh/rc.d/*.rsh`). Bash aliases and functions are not imported. A
+broken or unreadable rsh rc is reported but never prevents the shell from
+starting.
+
+Changing your user shell does not affect system boot scripts or root's shell.
+If a login ever misbehaves, recovery is simple from any TTY/root console:
+
+```sh
+sudo usermod -s /bin/bash reich      # switch back to bash
+```
+
+Bash stays installed and listed in `/etc/shells`. rsh relies on only `libc`,
+`libm` and `libgcc_s` at runtime.
 
 ## Quick tour
 
@@ -266,7 +307,13 @@ continues with the next statement (use `&&`, `||` or `exit` for control flow).
   keywords, aliases, user functions, `PATH` executables (with their directory
   as description), `$variables`, git subcommands/branches, and
   files/directories. Directories get a trailing `/` and no space; hidden files
-  require an explicit `.` prefix.
+  require an explicit `.` prefix. Commands are also completed after wrappers
+  such as `sudo`, `doas`, `env`, `command`, `exec`, `nohup`, `nice`, `timeout`,
+  `stdbuf`, `setsid`, `watch`, `xargs`, `pkexec`, `strace` and `run0` (external
+  executables only — builtins, aliases and functions are not offered there);
+  wrapper option values and the `timeout` duration are not treated as command
+  positions, and git branch completion works through wrappers too
+  (`sudo git checkout fe…`).
 - **Inline history hint** — typing the start of a previous command shows the
   rest in grey; `Ctrl-F` / `Alt-F` accepts the hint (or a word).
 - **Ctrl-R** — incremental history search with a `(reverse-search: …)` prompt.
@@ -337,11 +384,12 @@ slow-git PTY test:
 
 It covers:
 
-- `rsh -c exit` startup, 60 runs — median/p95 printed and budgeted (< 20 ms)
-- interactive first prompt in an empty directory, 7 runs — median 10.85 ms,
-  p95 12.73 ms (budget < 100 ms)
+- `rsh -c exit` startup, 60 runs — median/p95 printed and budgeted (< 20 ms);
+  about 1 ms because non-interactive modes skip profile import
+- interactive first prompt in an empty directory, 7 runs — median ~21 ms,
+  p95 ~21 ms (budget < 100 ms)
 - interactive first prompt with a typical rc (aliases, export, powerline
-  config) — median 10.86 ms, p95 12.20 ms (budget < 120 ms)
+  config) — median ~21 ms, p95 ~21 ms (budget < 120 ms)
 - a `git` shim that sleeps 1.5 s: the prompt must appear in under 0.9 s, typed
   commands must execute in under 0.8 s, and the branch must appear through an
   in-place repaint within 6 s
@@ -362,8 +410,8 @@ cargo clippy --all-targets -- -D warnings
 
 - Unit tests cover the lexer, parser (including adversarial token soup), command
   line parser, evaluator, builtins, expansion/globbing, job table, highlighter,
-  prompt rendering, git parser, battery parser, rc loading, completer and
-  prompt worker.
+  prompt rendering, git parser, battery parser, rc loading, login profile-env
+  parser, completer (including command-wrapper contexts) and prompt worker.
 - `tests/cli.rs` drives the real binary for `-c`, script/stdin modes, README
   examples, native external execution, real OS pipelines (`yes | head`, 20k-line
   pipes), redirections, globs, background jobs, statuses and error handling.
@@ -446,6 +494,11 @@ Intentional changes in 1.0:
   they shadow real commands when `rls` is absent.
 - `~/.config/reichsh/config.toml` is no longer read; put `prompt ...` commands
   in `~/.rshrc`.
+- As a login/interactive shell, rsh imports exported variables from your bash
+  login/profile scripts so PATH/JAVA_HOME and similar settings survive the
+  switch. Bash aliases/functions are not imported; add those to `~/.rshrc`.
+  Bash scripts run with `bash` explicitly, and `ssh host 'complex bash code'`
+  is interpreted by rsh (use `bash -c '…'` for bash-only syntax).
 - No command substitution `$(...)`, subshells `( ... )`, process substitution
   or fd duplication `2>&1` syntax in v1; use pipes, `save`/`open` and
   `sh -c '…'` where needed.

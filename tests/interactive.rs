@@ -377,6 +377,35 @@ fn auto_completion_popup_does_not_swallow_enter() {
 }
 
 #[test]
+fn completion_popup_after_sudo_offers_external_commands() {
+    let mut sh = PtyShell::spawn(None, None, &[]);
+    assert!(
+        sh.wait_initial_prompt(Duration::from_secs(5)),
+        "{:?}",
+        sh.text()
+    );
+    // After `sudo` the next word is an external command; typing its prefix
+    // opens the popup with PATH executables (not shell builtins/functions).
+    let mark = sh.mark();
+    sh.send("sudo gre");
+    assert!(
+        sh.wait_for_after(mark, "grep", Duration::from_secs(3)),
+        "no completion popup for a command after sudo: {:?}",
+        sh.since(mark)
+    );
+    sh.tab(); // accept grep
+    std::thread::sleep(Duration::from_millis(150));
+    sh.send("--version");
+    sh.enter();
+    assert!(
+        sh.wait_for_after(mark, "GNU grep", Duration::from_secs(3)),
+        "Tab after sudo did not complete the command: {:?}",
+        sh.since(mark)
+    );
+    let _ = sh.finish();
+}
+
+#[test]
 fn history_hint_and_ctrl_r_search() {
     let mut sh = PtyShell::spawn(None, None, &[]);
     assert!(

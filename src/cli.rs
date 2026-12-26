@@ -41,22 +41,29 @@ pub enum Mode {
 
 /// Parse command-line arguments (without argv[0]).
 pub fn parse_args(args: &[String]) -> Mode {
+    parse_args_with_login(args).0
+}
+
+/// Parse arguments and report whether login-shell startup was requested with
+/// `-l`/`--login` or a combined flag such as `-lc`.
+fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
     let mut command: Option<String> = None;
     let mut script: Option<PathBuf> = None;
     let mut force_interactive = false;
+    let mut login = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
             "-c" | "--command" => {
                 let Some(code) = args.get(i + 1) else {
-                    return Mode::Error(format!("{arg} needs a command string"));
+                    return (Mode::Error(format!("{arg} needs a command string")), login);
                 };
                 command = Some(code.clone());
                 i += 2;
             }
-            "--version" | "-V" => return Mode::Version,
-            "--help" | "-h" => return Mode::Help,
+            "--version" | "-V" => return (Mode::Version, login),
+            "--help" | "-h" => return (Mode::Help, login),
             "-i" | "--interactive" => {
                 force_interactive = true;
                 i += 1;
@@ -65,6 +72,7 @@ pub fn parse_args(args: &[String]) -> Mode {
                 // Login-shell invocation (also seen as argv[0] "-rsh"). rsh
                 // already loads its rc files for interactive shells, so this
                 // flag is accepted as a no-op.
+                login = true;
                 i += 1;
             }
             other if other.starts_with('-') && other.len() > 2 && !other.starts_with("--") => {
@@ -74,21 +82,24 @@ pub fn parse_args(args: &[String]) -> Mode {
                 let mut with_command = false;
                 while j < bytes.len() {
                     match bytes[j] {
-                        b'l' => {}
+                        b'l' => login = true,
                         b'i' => force_interactive = true,
                         b'c' => {
                             if j + 1 != bytes.len() {
-                                return Mode::Error(format!("unknown option: {other}"));
+                                return (Mode::Error(format!("unknown option: {other}")), login);
                             }
                             let Some(code) = args.get(i + 1) else {
-                                return Mode::Error("-c needs a command string".into());
+                                return (Mode::Error("-c needs a command string".into()), login);
                             };
                             command = Some(code.clone());
                             with_command = true;
                             break;
                         }
                         ch => {
-                            return Mode::Error(format!("unknown option: -{}", ch as char));
+                            return (
+                                Mode::Error(format!("unknown option: -{}", ch as char)),
+                                login,
+                            );
                         }
                     }
                     j += 1;
@@ -106,37 +117,56 @@ pub fn parse_args(args: &[String]) -> Mode {
                 i += 1;
             }
             other if other.starts_with('-') && other != "-" => {
-                return Mode::Error(format!("unknown option: {other}"));
+                return (Mode::Error(format!("unknown option: {other}")), login);
             }
             other => {
                 if script.is_none() {
                     script = Some(PathBuf::from(other));
                 } else {
-                    return Mode::Error(format!("unexpected argument: {other}"));
+                    return (Mode::Error(format!("unexpected argument: {other}")), login);
                 }
                 i += 1;
             }
         }
     }
-    if let Some(code) = command {
-        return Mode::Command(code);
-    }
-    if let Some(path) = script {
-        return Mode::Script(path);
-    }
-    if force_interactive {
-        return Mode::Interactive;
-    }
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    let mode = if let Some(code) = command {
+        Mode::Command(code)
+    } else if let Some(path) = script {
+        Mode::Script(path)
+    } else if force_interactive
+        || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+    {
         Mode::Interactive
     } else {
         Mode::Stdin
-    }
+    };
+    (mode, login)
 }
 
-/// Entry point used by `main`.
+/// Entry point used by `main` when argv[0] is not needed.
 pub fn run(args: &[String]) -> i32 {
-    match parse_args(args) {
+    run_with_argv0("rsh", args)
+}
+
+/// Entry point used by `main`. `argv[0]` is inspected for the leading `-` that
+/// login(1)/sshd/su use to mark a login shell, in addition to `-l`/`--login`.
+pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
+    let (mode, flag_login) = parse_args_with_login(args);
+    let argv0_login = argv0
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with('-'));
+    let login = argv0_login || flag_login;
+    // Login shells and every interactive session import the environment from
+    // bash's profile scripts (see login.rs): graphical terminals often start a
+    // non-login shell and would otherwise miss PATH/JAVA_HOME additions from
+    // ~/.bashrc after switching the login shell. Non-interactive `-c`/scripts
+    // are untouched and stay fast.
+    let interactive = matches!(&mode, Mode::Interactive);
+    if (login || interactive) && !matches!(&mode, Mode::Version | Mode::Help | Mode::Error(_)) {
+        crate::login::import_profile_environment();
+    }
+    match mode {
         Mode::Version => {
             println!("rsh {} ({})", crate::VERSION, crate::INTERACTIVE_NAME);
             0

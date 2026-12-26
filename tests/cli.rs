@@ -493,6 +493,100 @@ fn expression_read_builtin_reads_stdin() {
 }
 
 #[test]
+fn login_shell_imports_profile_environment_without_breaking_failures() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = dir.path().join("extrabin");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(
+        dir.path().join(".bash_profile"),
+        "export RSH_PROFILE_TEST=profile-ok\nif [ -f \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".bashrc"),
+        "case $- in *i*) ;; *) return;; esac\nexport RSH_BASHRC_TEST=interactive-bashrc-ok\nexport PATH=\"$HOME/extrabin:$PATH\"\n",
+    )
+    .unwrap();
+
+    let clean = |program: &Path, login_flag: bool, argv0_login: bool| {
+        let mut cmd = Command::new(program);
+        if argv0_login {
+            cmd.arg0("-rsh");
+        }
+        cmd.env_clear()
+            .env("HOME", dir.path())
+            .env("USER", "tester")
+            .env("LOGNAME", "tester")
+            .env("TERM", "xterm-256color")
+            .env("PATH", "/usr/bin:/bin");
+        if login_flag {
+            cmd.arg("-l");
+        }
+        if login_flag || argv0_login {
+            cmd.args([
+                "-c",
+                r#"print(env("RSH_PROFILE_TEST") + "|" + env("RSH_BASHRC_TEST") + "|" + env("JAVA_HOME")); print(env("PATH"))"#,
+            ]);
+        } else {
+            cmd.args([
+                "-c",
+                r#"print(env("RSH_PROFILE_TEST") + "|" + env("RSH_BASHRC_TEST")); print(env("PATH"))"#,
+            ]);
+        }
+        cmd.output().expect("run rsh")
+    };
+
+    // Non-login shells never run bash profiles: inherited env is untouched.
+    let out = clean(Path::new(bin()), false, false);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out_text = stdout(&out);
+    let lines: Vec<&str> = out_text.lines().collect();
+    assert_eq!(lines.first().copied(), Some("|"), "{lines:?}");
+    assert_eq!(lines.get(1).copied(), Some("/usr/bin:/bin"), "{lines:?}");
+
+    // `-l`/`--login` imports the environment from bash's login + interactive
+    // profiles (/etc/profile, ~/.bash_profile, ~/.bashrc), including PATH
+    // additions and exported tool variables.
+    for out in [
+        clean(Path::new(bin()), true, false),
+        clean(Path::new(bin()), false, true),
+    ] {
+        assert!(out.status.success(), "{}", stderr(&out));
+        let out_text = stdout(&out);
+        let lines: Vec<&str> = out_text.lines().collect();
+        assert!(
+            lines
+                .first()
+                .is_some_and(|l| l.starts_with("profile-ok|interactive-bashrc-ok|")),
+            "{lines:?}"
+        );
+        let path = lines.get(1).copied().unwrap_or("");
+        assert!(
+            path.starts_with(&format!("{}:", extra.display())),
+            "profile PATH addition missing: {path:?}"
+        );
+        assert!(path.contains("/usr/local/bin"), "{path:?}");
+    }
+
+    // A broken profile must not stop a login shell from starting: the bash
+    // helper exits before printing the environment marker, import is skipped,
+    // and the inherited environment is used.
+    let broken = tempfile::tempdir().unwrap();
+    std::fs::write(broken.path().join(".bash_profile"), "exit 7\n").unwrap();
+    let out = Command::new(bin())
+        .env_clear()
+        .env("HOME", broken.path())
+        .env("USER", "tester")
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-l", "-c", r#"print("survived=" + env("PATH"))"#])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "survived=/usr/bin:/bin\n");
+}
+
+#[test]
 fn binary_has_no_python_dependency() {
     let dir = tempfile::tempdir().unwrap();
     // Run with a minimal PATH that contains no python binary at all.

@@ -12,6 +12,7 @@ pub const INTERACTIVE_NAME: &str = "reichsh";
 pub mod cli;
 pub mod exec;
 pub mod lang;
+pub mod login;
 pub mod prompt;
 pub mod rc;
 pub mod shell;
