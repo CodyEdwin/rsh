@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "rsh"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "glob",
  "libc",

@@ -3,6 +3,13 @@
 All notable user-visible changes are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.0.1 — 2026-12-25
+
+- CLI accepts login-shell flags: `-l` / `--login` and combined short flags
+  such as `-lc CODE`, `-il`, and `-ilc CODE`. This lets `rsh` be used directly
+  as a login/default shell with terminals and tools that pass those flags.
+  `--help` lists `-l, --login`.
+
 ## 1.0.0 — 2026-12-25
 
 Complete native rewrite in Rust. `rsh` is now a single compiled binary; Python

@@ -15,6 +15,7 @@ USAGE:
 OPTIONS:
     -c, --command <CODE>   Evaluate CODE and exit
     -i, --interactive      Force interactive mode
+    -l, --login            Accepted for login-shell compatibility
         --version          Print version and exit
     -h, --help             Print this help and exit
 
@@ -59,6 +60,40 @@ pub fn parse_args(args: &[String]) -> Mode {
             "-i" | "--interactive" => {
                 force_interactive = true;
                 i += 1;
+            }
+            "-l" | "--login" => {
+                // Login-shell invocation (also seen as argv[0] "-rsh"). rsh
+                // already loads its rc files for interactive shells, so this
+                // flag is accepted as a no-op.
+                i += 1;
+            }
+            other if other.starts_with('-') && other.len() > 2 && !other.starts_with("--") => {
+                // Combined short flags such as `-lc 'cmd'` or `-il`.
+                let bytes = other.as_bytes();
+                let mut j = 1usize;
+                let mut with_command = false;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'l' => {}
+                        b'i' => force_interactive = true,
+                        b'c' => {
+                            if j + 1 != bytes.len() {
+                                return Mode::Error(format!("unknown option: {other}"));
+                            }
+                            let Some(code) = args.get(i + 1) else {
+                                return Mode::Error("-c needs a command string".into());
+                            };
+                            command = Some(code.clone());
+                            with_command = true;
+                            break;
+                        }
+                        ch => {
+                            return Mode::Error(format!("unknown option: -{}", ch as char));
+                        }
+                    }
+                    j += 1;
+                }
+                i += if with_command { 2 } else { 1 };
             }
             "--" => {
                 if let Some(s) = args.get(i + 1) {
@@ -202,5 +237,30 @@ mod tests {
         assert!(matches!(parse_args(&args(&["-c"])), Mode::Error(_)));
         assert!(matches!(parse_args(&args(&["--bogus"])), Mode::Error(_)));
         assert!(matches!(parse_args(&args(&["a", "b"])), Mode::Error(_)));
+
+        // Login-shell flags, alone and combined as `-lc` / `-ilc`.
+        assert_eq!(
+            parse_args(&args(&["-l", "-c", "print(1)"])),
+            Mode::Command("print(1)".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["--login", "--command", "print(2)"])),
+            Mode::Command("print(2)".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["-lc", "print(3)"])),
+            Mode::Command("print(3)".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["-ilc", "print(4)"])),
+            Mode::Command("print(4)".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["-il", "script.rsh"])),
+            Mode::Script(PathBuf::from("script.rsh"))
+        );
+        assert!(matches!(parse_args(&args(&["-lc"])), Mode::Error(_)));
+        assert!(matches!(parse_args(&args(&["-ci"])), Mode::Error(_)));
+        assert!(matches!(parse_args(&args(&["-lz"])), Mode::Error(_)));
     }
 }
