@@ -1,0 +1,37 @@
+[package]
+name = "rsh"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+description = "rsh — a fast, structured shell with a ble.sh-class line editor and a powerlevel10k-style prompt"
+license = "MIT"
+repository = "https://github.com/CodyEdwin/rsh"
+readme = "README.md"
+keywords = ["shell", "terminal", "line-editor", "prompt"]
+categories = ["command-line-utilities", "command-line-interface"]
+
+[[bin]]
+name = "rsh"
+path = "src/main.rs"
+
+[lib]
+name = "rsh"
+path = "src/lib.rs"
+
+[dependencies]
+reedline = "0.54"
+nix = { version = "0.32", features = ["process", "signal", "term", "fs", "user", "hostname", "resource"] }
+libc = "0.2"
+glob = "0.3"
+serde_json = "1"
+unicode-width = "0.2"
+nu-ansi-term = "0.50"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

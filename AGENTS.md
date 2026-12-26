@@ -4,57 +4,98 @@ Binding instructions for any human or AI working on `rsh` / `reichsh`.
 
 ## Overview
 
-`rsh` is the language; `reichsh` is the interactive front-end. It is vendored
-into [ReichArch](https://github.com/CodyEdwin/ReichArch) and is the intended
-default Shell tab.
+`rsh` is the language and non-interactive runner; `reichsh` is the interactive
+front end (the same binary, also installed as an `rsh` symlink). Version 1.0 is
+a native Rust rewrite. It is vendored into ReichArch and is the intended
+default Shell tab. There is no Python runtime and bash is never used as an
+execution backend for ordinary commands.
 
 ## Rules
 
-- **Modular by default.** `lang.py` must not import `prompt.py`/`repl.py`;
-  UI concerns stay in `prompt.py`. New builtins go in `lang.py` (or a future
-  `builtins.py`) with a short docstring comment.
+- **Rust, edition 2024.** Keep the crate building on stable Rust; `Cargo.lock`
+  is committed for the binary.
+- **Before release:** `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test` and
+  `./scripts/bench.sh` (needs `git` and `/usr/bin/git` for some tests) must
+  pass. Run `cargo test --release` when touching timing-sensitive code.
 - **No silent behaviour changes.** Update `CHANGELOG.md` for anything a user
-  can notice, and `README.md` for syntax/flag changes.
-- **Tests before release:** `python3 -m unittest discover -s tests` and
-  `sh tests/smoke.sh` must pass.
-- **Keep the installed layout working:** `bin/rsh` resolves the package from
-  the repo and from `$prefix/lib`; `install.sh` and `PKGBUILD` must match.
-- **Python 3 stdlib only** for the language; `prompt_toolkit` is required only
-  for the interactive REPL (import lazily inside `repl.py`).
+  can notice and `README.md` for syntax, flags, prompt settings or builtins.
+- **No Python and no bash in the command path.** Tests and tooling scripts are
+  POSIX sh or Rust. External commands are resolved and spawned directly. Bash
+  may only be invoked when the user explicitly asks for it.
+- **Keep layers separate.** `src/lang/` (syntax tree, lexer, parser, values,
+  evaluator, builtins) and `src/exec/` (expansion, processes, jobs) must not
+  import `src/ui/` or reedline. `src/prompt/render.rs` stays pure (inputs come
+  from `PromptFacts`); slow facts belong in `src/prompt/info.rs` and run on the
+  worker in `src/prompt/worker.rs`. UI concerns live in `src/ui/`.
+- **The prompt must never block.** Never run git, filesystem walks of unknown
+  size, or sleeps synchronously while rendering. Add slow segments to the
+  worker; test additions with the slow-git PTY test or a similar shim.
+- **Terminal ownership.** Any code that changes terminal modes, process groups
+  or foreground ownership must restore them on normal exit, stops and
+  unwinding, and needs coverage in `tests/interactive.rs` (or a unit test for
+  the job-table logic).
+- **Tests alongside code.** Unit tests live next to their modules. CLI
+  behaviour goes in `tests/cli.rs`; PTY/editor/job-control behaviour in
+  `tests/interactive.rs` using `tests/common/mod.rs`. Performance budgets live
+  in ignored tests in `tests/perf.rs` and are run by `scripts/bench.sh`.
+- **Install layout must keep working:** `install.sh` (with `PREFIX` and
+  `DESTDIR`), `PKGBUILD` and `README.md` must agree on binary name, symlink,
+  version and dependency list.
 
 ## Structure
 
-- `rsh/lang.py` — lexer, parser, evaluator, builtins, pipelines, redirections.
-- `rsh/prompt.py` — prompt segments, git/battery, highlighter, completion list.
-- `rsh/repl.py` — prompt_toolkit session loop.
-- `rsh/cli.py` — argument handling and modes.
-- `bin/rsh` — launcher; `bin/reichsh` symlink at install time.
-- `tests/` — unittest + smoke.
+- `src/main.rs` — thin entry point.
+- `src/cli.rs` — argument parsing and `-c` / script / stdin / interactive modes.
+- `src/rc.rs` — interactive rc loading (`/etc/rsh/rshrc`, `~/.rshrc`, legacy
+  names, `~/.config/rsh/rc.d/*.rsh`).
+- `src/shell.rs` — `Shell` state: environment, aliases, status, jobs, prompt
+  config, output capture.
+- `src/lang/` — `ast`, `lexer`, `parser` (completeness shared with the editor),
+  `cmdline` (shell words, redirections, pipelines, `&&`/`||`/`&`), `value`
+  (values, functions, lexical environments), `eval`, `builtins`.
+- `src/exec/` — `mod` (planning, external spawn, pure external and value
+  pipelines, redirections), `expand` (quotes, variables, tilde, `{expr}`,
+  globs, blocks), `jobs` (job table, waits, `tcsetpgrp`/termios, `jobs`/`fg`/
+  `bg`/`wait`/`disown`).
+- `src/prompt/` — `config` (`prompt` settings), `info` (git porcelain v2,
+  battery), `render` (pure segment/theme rendering, indicators), `worker`
+  (async facts, shared snapshot, repaint wakeup).
+- `src/ui/` — `mod` (reedline setup, keybindings, REPL loop), `prompt`
+  (reedline `Prompt`), `highlight`, `completer`.
+- `tests/cli.rs`, `tests/interactive.rs`, `tests/perf.rs`, `tests/common/mod.rs`.
+- `scripts/bench.sh`, `install.sh`, `PKGBUILD`, `VERSION`, `README.md`,
+  `CHANGELOG.md`.
 
-## History
+## Semantics worth remembering
 
-- 0.1.0 — extracted from ReichArch's monolith into this package; `let`/`fn`/
-  `if`/`for`/`while`, closures, interpolation, structured pipelines, prompt UI,
-  highlighting, suggestions, completion, status toolbar.
-- 0.2.2 — canonical rc is `~/.rshrc` (system `/etc/rsh/rshrc`, then
-  `~/.config/rsh/rc.d/*.rsh`); older names remain legacy fallbacks.
-- 0.2.0 — rc system (`/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh`, `rc.d/*.rsh`),
-  `alias`/`unalias`, `export`/`unset`, `source`, live `prompt` settings, ANSI
-  palette prompt so themes recolor it.
-
-## Roadmap
-
-1. v1: own parser/executor (no bash backend), job control, `&&`/`||`, globbing.
-   Also: project-local `.rshrc`, prompt themes/config in rsh itself.
-2. Split `lang.py` into `lexer.py`, `parser.py`, `interp.py`, `builtins.py`.
-3. ble.sh-class extras: region ops, selection menus, transient prompt, themes.
-4. Make `reichsh` the default Shell tab in ReichArch and port `rls` aliases.
+- Command pipeline failures print a diagnostic and set `last_status`; they do
+  not abort a script. Language/evaluator errors abort the current source.
+- The final value of every command pipeline is printed when non-nil; top-level
+  expressions echo in the REPL and `-c` (not in scripts).
+- `true`/`false` in command position are commands. Bare identifiers at top
+  level are commands; use `print(x)` or `(x)` for values.
+- `sort`/`env` with arguments mean the external tools; with no arguments (or a
+  `sort` block) they are the structured builtins. `^name` always forces an
+  external binary. Aliases expand only in interactive shells.
+- Blocks (`if`/`for`/`while`/`fn`/closures) parse expressions first and fall
+  back to commands; top-level statements parse commands first and only treat
+  unambiguous expression syntax (`name(...)`, literals with operators, `[`,
+  `{`, quotes, `!`, `-`, digits) as expressions. Keep this classification in
+  sync with the highlighter/completer expectations.
 
 ## Release
 
-Bump `VERSION` in `rsh/lang.py`, add a CHANGELOG entry, tag `vX.Y.Z`, and sync
-`app/src/main/assets/bootstrap/reichsh` in ReichArch.
+1. Update `CHANGELOG.md` and bump the version in `Cargo.toml`, `VERSION` and
+   `PKGBUILD` (`pkgver`).
+2. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+   `cargo test`, `./scripts/bench.sh` and the install smoke test
+   (`PREFIX=$(mktemp -d) ./install.sh`).
+3. Commit, tag `vX.Y.Z`, and push only when credentials are available (never
+   invent a publish target). Build and checksum the release binary, and sync
+   `app/src/main/assets/bootstrap/reichsh` in ReichArch when asked.
 
 ## Language policy
 
-- **JVM/Android code: Java only. Never Kotlin.**
+- **JVM/Android code (ReichArch): Java only. Never Kotlin.**
+- rsh itself is Rust only; no Python fallback scripts.

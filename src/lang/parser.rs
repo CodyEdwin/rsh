@@ -1,0 +1,1450 @@
+//! Parser for rsh statements and expressions.
+//!
+//! A source file is split into statements at top-level newlines and `;`
+//! (respecting quotes, comments and bracket nesting). Each statement is then
+//! classified as a keyword statement (`let`, `fn`, `if`, ...), an assignment,
+//! an expression statement (`print(...)`, `ls(...) | ...`) or a command line.
+//! Block bodies are parsed recursively from their raw source text, so commands
+//! may appear inside `if`/`for`/`while` bodies and closures.
+
+use std::rc::Rc;
+
+use crate::lang::ast::*;
+use crate::lang::cmdline;
+use crate::lang::lexer::{LexError, Token, TokenKind, tokenize};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+    pub span: Span,
+    pub incomplete: bool,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+impl From<LexError> for ParseError {
+    fn from(e: LexError) -> Self {
+        Self {
+            message: e.message,
+            span: e.span,
+            incomplete: e.incomplete,
+        }
+    }
+}
+
+/// Result of checking whether a buffer is ready to execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completeness {
+    /// Parses, or fails in a way that is worth reporting now.
+    Complete,
+    /// More input is needed (open quotes/brackets or a dangling operator).
+    Incomplete,
+}
+
+const KEYWORDS: &[&str] = &[
+    "let", "fn", "if", "else", "for", "while", "return", "break", "continue", "in", "true",
+    "false", "nil", "and", "or", "not",
+];
+
+pub fn is_keyword(word: &str) -> bool {
+    KEYWORDS.contains(&word)
+}
+
+/// True when the buffer can be executed (or should be reported as an error).
+/// Invalid syntax that is not merely incomplete returns `Complete` so the
+/// editor submits it and the evaluator reports the diagnostic.
+pub fn completeness(src: &str) -> Completeness {
+    match parse_program(src) {
+        Ok(_) => Completeness::Complete,
+        Err(e) if e.incomplete => Completeness::Incomplete,
+        Err(_) => Completeness::Complete,
+    }
+}
+
+pub fn is_complete(src: &str) -> bool {
+    completeness(src) == Completeness::Complete
+}
+
+#[derive(Default, Debug)]
+struct ScanState {
+    quote: Option<char>,
+    escape: bool,
+    curly: i32,
+    paren: i32,
+    bracket: i32,
+    trailing_backslash: bool,
+    in_comment: bool,
+}
+
+impl ScanState {
+    fn depth(&self) -> i32 {
+        self.curly + self.paren + self.bracket
+    }
+}
+
+/// Scan quotes, escapes, comments and bracket nesting. Used both for
+/// completeness checking and for statement splitting.
+fn scan(src: &str) -> ScanState {
+    let chars: Vec<char> = src.chars().collect();
+    let mut st = ScanState::default();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+        if st.in_comment {
+            if ch == '\n' {
+                st.in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = st.quote {
+            if st.escape {
+                st.escape = false;
+            } else if ch == '\\' {
+                st.escape = true;
+            } else if ch == q {
+                st.quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                if i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                st.trailing_backslash = true;
+            }
+            '\'' | '"' => st.quote = Some(ch),
+            '#' if prev.is_none_or(char::is_whitespace) => st.in_comment = true,
+            '{' => st.curly += 1,
+            '}' => st.curly -= 1,
+            '(' => st.paren += 1,
+            ')' => st.paren -= 1,
+            '[' => st.bracket += 1,
+            ']' => st.bracket -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    st
+}
+
+/// Find the matching `}` for the `{` at byte offset `open_pos`.
+/// Returns the byte offset of the closing brace.
+pub fn find_matching_brace(src: &str, open_pos: usize) -> Option<usize> {
+    if src.as_bytes().get(open_pos) != Some(&b'{') {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut comment = false;
+    let mut i = open_pos;
+    let mut prev: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if comment {
+            if b == b'\n' {
+                comment = false;
+            }
+            prev = Some(b);
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            prev = Some(b);
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                prev = Some(b);
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => quote = Some(b),
+            b'#' if prev.is_none_or(|p| p.is_ascii_whitespace()) => comment = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        prev = Some(b);
+        i += 1;
+    }
+    None
+}
+
+fn ends_with_continuation(s: &str) -> bool {
+    let t = s.trim_end();
+    if t.is_empty() {
+        return false;
+    }
+    t.ends_with('|')
+        || t.ends_with("&&")
+        || t.ends_with(',')
+        || (t.ends_with('=') && (first_word(t) == "let" || looks_like_assignment(t)))
+}
+
+/// Split source into top-level statements. Separators are newlines (unless
+/// the statement clearly continues) and `;` at bracket depth zero. Comments
+/// are dropped from the returned text. The input is expected to be balanced;
+/// unbalanced input still yields a best-effort tail.
+pub fn split_statements(src: &str) -> Vec<&str> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut end = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut comment = false;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if comment {
+            if b == b'\n' {
+                comment = false;
+                if let Some(s) = start {
+                    if ends_with_continuation(&src[s..end]) {
+                        end = i + 1;
+                    } else {
+                        push_trimmed(&mut out, &src[s..end]);
+                        start = None;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if start.is_none() {
+                start = Some(i);
+            }
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            end = i;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => {
+                // Line continuation: skip both bytes; pending text stays.
+                i += 2;
+            }
+            b'\'' | b'"' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                quote = Some(b);
+                i += 1;
+                end = i;
+            }
+            b'#' if start.is_none() || (i > 0 && bytes[i - 1].is_ascii_whitespace()) => {
+                comment = true;
+                i += 1;
+            }
+            b'{' | b'(' | b'[' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth += 1;
+                i += 1;
+                end = i;
+            }
+            b'}' | b')' | b']' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth -= 1;
+                i += 1;
+                end = i;
+            }
+            b';' if depth <= 0 => {
+                if let Some(s) = start {
+                    push_trimmed(&mut out, &src[s..end]);
+                }
+                start = None;
+                i += 1;
+            }
+            b'\n' if depth <= 0 => {
+                if let Some(s) = start {
+                    if ends_with_continuation(&src[s..end]) {
+                        end = i + 1;
+                    } else {
+                        push_trimmed(&mut out, &src[s..end]);
+                        start = None;
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                    end = i + 1;
+                } else if start.is_some() {
+                    end = i + 1;
+                }
+                i += 1;
+            }
+        }
+    }
+    if let Some(s) = start {
+        push_trimmed(&mut out, &src[s..end]);
+    }
+    out
+}
+
+fn push_trimmed<'a>(out: &mut Vec<&'a str>, s: &'a str) {
+    let t = s.trim();
+    if !t.is_empty() {
+        out.push(t);
+    }
+}
+
+fn first_word(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    &s[..i]
+}
+
+fn looks_like_assignment(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i < bytes.len() && bytes[i] == b'=' && bytes.get(i + 1) != Some(&b'=')
+}
+
+/// First token is `ident(`, `ident[`, `ident.` (or `(`), i.e. an expression
+/// rather than a command. `ls -la` deliberately does not match, and neither
+/// does `echo (hi)`: the call bracket must touch the name.
+pub(crate) fn looks_like_expression(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    match first {
+        b'(' | b'[' | b'{' | b'"' | b'\'' | b'!' | b'-' => return true,
+        b'0'..=b'9' => return true,
+        _ => {}
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    let word = &s[..i];
+    // `true`/`false`/`nil` in command position are commands (exit status),
+    // not value expressions; wrap them in parentheses to echo the value.
+    if word == "not" {
+        return true;
+    }
+    matches!(bytes.get(i), Some(b'(' | b'[' | b'.'))
+}
+
+/// How to classify a statement that does not start with a keyword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Top level: `ls -la` is a command, `ls(...)` is an expression.
+    CommandFirst,
+    /// Inside blocks, function bodies and closures: try a full expression
+    /// first so `x * 2` and `{ |x| x + 1 }` work, then fall back to commands.
+    ExprFirst,
+}
+
+/// Parse a whole source string into a program.
+pub fn parse_program(src: &str) -> Result<Program, ParseError> {
+    parse_program_mode(src, Mode::CommandFirst)
+}
+
+fn parse_program_mode(src: &str, mode: Mode) -> Result<Program, ParseError> {
+    let st = scan(src);
+    if st.quote.is_some() || st.trailing_backslash {
+        return Err(ParseError {
+            message: "unterminated input".into(),
+            span: Span::new(src.len().saturating_sub(1), src.len()),
+            incomplete: true,
+        });
+    }
+    if st.depth() > 0 {
+        return Err(ParseError {
+            message: "unclosed block or bracket".into(),
+            span: Span::new(src.len(), src.len()),
+            incomplete: true,
+        });
+    }
+    let mut stmts = Vec::new();
+    for statement in split_statements(src) {
+        if statement.is_empty() {
+            continue;
+        }
+        stmts.push(parse_statement_mode(statement, mode)?);
+    }
+    Ok(Program { stmts })
+}
+
+/// Keywords that introduce statements of their own. Value literals such as
+/// `true`, `false` and `nil` are expressions, not statement keywords.
+const STATEMENT_KEYWORDS: &[&str] = &[
+    "let", "fn", "if", "else", "for", "while", "return", "break", "continue",
+];
+
+/// True when a top-level `|`, `&` pipeline/logical/background operator appears
+/// outside quotes and brackets. `ls("/etc") | where ...` starts like an
+/// expression but is a command pipeline.
+fn has_top_level_command_operator(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut depth = 0i32;
+    let mut comment = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if comment {
+            if b == b'\n' {
+                comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => i += 2,
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                comment = true;
+                i += 1;
+            }
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b')' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'|' | b'&' if depth <= 0 => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// True when a statement looks like `command -flag ...` rather than a
+/// subtraction. Used only in expression-first blocks, where `ls -la` would
+/// otherwise parse as `ls - la`.
+fn has_flag_argument(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return false;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    // `-x`, `--long`, `-n5` are flags; a standalone `-` or `- 1` is an operator.
+    bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|b| !b.is_ascii_whitespace())
+}
+
+/// Parse a single expression (used by interpolation and tests).
+pub fn parse_expression(src: &str) -> Result<Expr, ParseError> {
+    let mut parser = Parser::new(src)?;
+    let expr = parser.parse_expr(0)?;
+    parser.expect_end()?;
+    Ok(expr)
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    toks: Vec<Token>,
+    i: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Result<Self, ParseError> {
+        let src = src.trim();
+        Ok(Self {
+            src,
+            toks: tokenize(src)?,
+            i: 0,
+        })
+    }
+
+    fn peek(&self) -> &Token {
+        &self.toks[self.i.min(self.toks.len() - 1)]
+    }
+
+    fn peek_n(&self, n: usize) -> &Token {
+        &self.toks[(self.i + n).min(self.toks.len() - 1)]
+    }
+
+    fn next(&mut self) -> Token {
+        let t = self.peek().clone();
+        if self.i < self.toks.len() - 1 {
+            self.i += 1;
+        }
+        t
+    }
+
+    fn at_end(&self) -> bool {
+        self.peek().kind == TokenKind::Eof
+    }
+
+    fn error<T>(&self, msg: impl Into<String>) -> Result<T, ParseError> {
+        let t = self.peek();
+        Err(ParseError {
+            message: msg.into(),
+            span: t.span,
+            incomplete: t.kind == TokenKind::Eof,
+        })
+    }
+
+    fn expect_punct(&mut self, p: &str) -> Result<Token, ParseError> {
+        if self.peek().is_punct(p) {
+            Ok(self.next())
+        } else {
+            let got = self.peek().text.clone();
+            self.error(format!("expected '{p}', got '{got}'"))
+        }
+    }
+
+    fn expect_ident(&mut self, what: &str) -> Result<String, ParseError> {
+        if self.peek().kind == TokenKind::Ident {
+            Ok(self.next().text)
+        } else {
+            let got = self.peek().text.clone();
+            self.error(format!("expected {what}, got '{got}'"))
+        }
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.peek().kind == TokenKind::Newline {
+            self.i += 1;
+        }
+    }
+
+    fn expect_end(&mut self) -> Result<(), ParseError> {
+        self.skip_newlines();
+        if self.at_end() {
+            Ok(())
+        } else {
+            let t = self.peek();
+            self.error(format!("unexpected token '{}'", t.text))
+        }
+    }
+
+    fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
+        self.skip_newlines();
+        let t = self.peek().clone();
+        if t.kind == TokenKind::Eof {
+            return Ok(Stmt::Expr(Expr::new(ExprKind::Nil, t.span)));
+        }
+        let span = t.span;
+        if t.kind == TokenKind::Ident {
+            match t.text.as_str() {
+                "let" => {
+                    self.next();
+                    let name = self.expect_ident("variable name")?;
+                    if !self.peek().is_op("=") {
+                        return self.error("expected '=' after variable name");
+                    }
+                    self.next();
+                    let expr = self.parse_expr(0)?;
+                    return Ok(Stmt::Let { name, expr, span });
+                }
+                "fn" => {
+                    self.next();
+                    let name = self.expect_ident("function name")?;
+                    self.expect_punct("(")?;
+                    let mut params = Vec::new();
+                    self.skip_newlines();
+                    if !self.peek().is_punct(")") {
+                        loop {
+                            self.skip_newlines();
+                            params.push(self.expect_ident("parameter name")?);
+                            self.skip_newlines();
+                            if self.peek().is_punct(",") {
+                                self.next();
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    self.expect_punct(")")?;
+                    let body = self.parse_brace_block()?;
+                    return Ok(Stmt::Fn {
+                        name,
+                        params,
+                        body,
+                        span,
+                    });
+                }
+                "if" => {
+                    self.next();
+                    return self.parse_if(span);
+                }
+                "for" => {
+                    self.next();
+                    let var = self.expect_ident("loop variable")?;
+                    if !self.peek().is_ident("in") {
+                        return self.error("expected 'in' after loop variable");
+                    }
+                    self.next();
+                    let iter = self.parse_expr(0)?;
+                    let body = self.parse_brace_block()?;
+                    return Ok(Stmt::For {
+                        var,
+                        iter,
+                        body: (*body).clone(),
+                        span,
+                    });
+                }
+                "while" => {
+                    self.next();
+                    let cond = self.parse_expr(0)?;
+                    let body = self.parse_brace_block()?;
+                    return Ok(Stmt::While {
+                        cond,
+                        body: (*body).clone(),
+                        span,
+                    });
+                }
+                "return" => {
+                    self.next();
+                    if self.at_end() || self.peek().kind == TokenKind::Newline {
+                        return Ok(Stmt::Return(None));
+                    }
+                    let expr = self.parse_expr(0)?;
+                    return Ok(Stmt::Return(Some(expr)));
+                }
+                "break" => {
+                    self.next();
+                    return Ok(Stmt::Break);
+                }
+                "continue" => {
+                    self.next();
+                    return Ok(Stmt::Continue);
+                }
+                "else" => return self.error("'else' without a matching 'if'"),
+                _ => {}
+            }
+        }
+        // bare assignment: ident = expr
+        if t.kind == TokenKind::Ident && self.peek_n(1).is_op("=") {
+            let name = self.next().text;
+            self.next();
+            let expr = self.parse_expr(0)?;
+            return Ok(Stmt::Assign { name, expr, span });
+        }
+        let expr = self.parse_expr(0)?;
+        Ok(Stmt::Expr(expr))
+    }
+
+    fn parse_if(&mut self, span: Span) -> Result<Stmt, ParseError> {
+        let mut branches = Vec::new();
+        let cond = self.parse_expr(0)?;
+        let body = self.parse_brace_block()?;
+        branches.push((cond, (*body).clone()));
+        let mut else_body = None;
+        loop {
+            let save = self.i;
+            self.skip_newlines();
+            if self.peek().kind == TokenKind::Ident && self.peek().text == "else" {
+                self.next();
+                self.skip_newlines();
+                if self.peek().kind == TokenKind::Ident && self.peek().text == "if" {
+                    self.next();
+                    let cond = self.parse_expr(0)?;
+                    let body = self.parse_brace_block()?;
+                    branches.push((cond, (*body).clone()));
+                    continue;
+                }
+                let body = self.parse_brace_block()?;
+                else_body = Some((*body).clone());
+                break;
+            }
+            self.i = save;
+            break;
+        }
+        Ok(Stmt::If {
+            branches,
+            else_body,
+            span,
+        })
+    }
+
+    /// Parse a `{ ... }` block starting at the current `{` token. The body
+    /// is parsed as a full program from the raw source slice, so commands are
+    /// allowed inside control flow. Leaves the cursor after the closing brace.
+    /// Expressions are tried first inside blocks, so `x * 2` is arithmetic.
+    fn parse_brace_block(&mut self) -> Result<Rc<Program>, ParseError> {
+        self.skip_newlines();
+        let t = self.peek().clone();
+        if !t.is_punct("{") {
+            let got = t.text.clone();
+            return self.error(format!("expected '{{' to start a block, got '{got}'"));
+        }
+        let open = t.span.start;
+        let Some(close) = find_matching_brace(self.src, open) else {
+            return Err(ParseError {
+                message: "unclosed block".into(),
+                span: Span::new(open, self.src.len()),
+                incomplete: true,
+            });
+        };
+        let inner = &self.src[open + 1..close];
+        let program = parse_program_mode(inner, Mode::ExprFirst)?;
+        while !self.at_end() && self.peek().span.start <= close {
+            self.i += 1;
+        }
+        Ok(Rc::new(program))
+    }
+
+    fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let t = self.peek().clone();
+            let sym = if t.kind == TokenKind::Op || t.kind == TokenKind::Ident {
+                t.text.as_str()
+            } else {
+                ""
+            };
+            let Some(op) = BinOp::from_symbol(sym) else {
+                break;
+            };
+            let prec = op.precedence();
+            if prec < min_prec {
+                break;
+            }
+            self.next();
+            let next_min = if op.is_right_assoc() { prec } else { prec + 1 };
+            let right = self.parse_expr(next_min)?;
+            let start = left.span.start;
+            let end = right.span.end;
+            left = Expr::new(
+                ExprKind::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                Span::new(start, end),
+            );
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, ParseError> {
+        let t = self.peek().clone();
+        let op = if t.is_op("-") {
+            Some(UnOp::Neg)
+        } else if t.is_op("!") || t.is_ident("not") {
+            Some(UnOp::Not)
+        } else {
+            None
+        };
+        if let Some(op) = op {
+            self.next();
+            let expr = self.parse_unary()?;
+            let span = Span::new(t.span.start, expr.span.end);
+            return Ok(Expr::new(
+                ExprKind::Unary {
+                    op,
+                    expr: Box::new(expr),
+                },
+                span,
+            ));
+        }
+        let primary = self.parse_primary()?;
+        self.parse_postfix(primary)
+    }
+
+    fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
+        loop {
+            if self.peek().is_punct("(") {
+                self.next();
+                let mut args = Vec::new();
+                self.skip_newlines();
+                if !self.peek().is_punct(")") {
+                    loop {
+                        self.skip_newlines();
+                        args.push(self.parse_expr(0)?);
+                        self.skip_newlines();
+                        if self.peek().is_punct(",") {
+                            self.next();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                let close = self.expect_punct(")")?;
+                let span = Span::new(expr.span.start, close.span.end);
+                expr = Expr::new(
+                    ExprKind::Call {
+                        callee: Box::new(expr),
+                        args,
+                    },
+                    span,
+                );
+            } else if self.peek().is_punct("[") {
+                self.next();
+                let index = self.parse_expr(0)?;
+                let close = self.expect_punct("]")?;
+                let span = Span::new(expr.span.start, close.span.end);
+                expr = Expr::new(
+                    ExprKind::Index {
+                        target: Box::new(expr),
+                        index: Box::new(index),
+                    },
+                    span,
+                );
+            } else if self.peek().is_punct(".") {
+                self.next();
+                let field = self.expect_ident("field name")?;
+                let end = self.toks[self.i.saturating_sub(1)].span.end;
+                let span = Span::new(expr.span.start, end);
+                expr = Expr::new(
+                    ExprKind::Field {
+                        target: Box::new(expr),
+                        field,
+                    },
+                    span,
+                );
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        let t = self.next();
+        let span = t.span;
+        match t.kind {
+            TokenKind::Number => {
+                if t.text.contains('.') {
+                    let v: f64 = t.text.parse().map_err(|_| self.lex_number_error(&t))?;
+                    Ok(Expr::new(ExprKind::Float(v), span))
+                } else {
+                    let v: i64 = t.text.parse().map_err(|_| self.lex_number_error(&t))?;
+                    Ok(Expr::new(ExprKind::Int(v), span))
+                }
+            }
+            TokenKind::Str => Ok(Expr::new(ExprKind::Str(t.text), span)),
+            TokenKind::Var => Ok(Expr::new(ExprKind::Var(t.text[1..].to_string()), span)),
+            TokenKind::Ident => match t.text.as_str() {
+                "true" => Ok(Expr::new(ExprKind::Bool(true), span)),
+                "false" => Ok(Expr::new(ExprKind::Bool(false), span)),
+                "nil" => Ok(Expr::new(ExprKind::Nil, span)),
+                _ => Ok(Expr::new(ExprKind::Var(t.text), span)),
+            },
+            TokenKind::Punct if t.text == "(" => {
+                let expr = self.parse_expr(0)?;
+                let close = self.expect_punct(")")?;
+                Ok(Expr::new(expr.kind, Span::new(span.start, close.span.end)))
+            }
+            TokenKind::Punct if t.text == "[" => {
+                let mut items = Vec::new();
+                self.skip_newlines();
+                if !self.peek().is_punct("]") {
+                    loop {
+                        self.skip_newlines();
+                        items.push(self.parse_expr(0)?);
+                        self.skip_newlines();
+                        if self.peek().is_punct(",") {
+                            self.next();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                let close = self.expect_punct("]")?;
+                Ok(Expr::new(
+                    ExprKind::List(items),
+                    Span::new(span.start, close.span.end),
+                ))
+            }
+            TokenKind::Punct if t.text == "{" => {
+                if self.peek().is_op("|") {
+                    self.parse_closure(span)
+                } else {
+                    self.parse_map(span)
+                }
+            }
+            TokenKind::Eof => self.error("unexpected end of input"),
+            _ => self.error(format!("unexpected token '{}'", t.text)),
+        }
+    }
+
+    fn lex_number_error(&self, t: &Token) -> ParseError {
+        ParseError {
+            message: format!("invalid number '{}'", t.text),
+            span: t.span,
+            incomplete: false,
+        }
+    }
+
+    fn parse_closure(&mut self, open_span: Span) -> Result<Expr, ParseError> {
+        let open = open_span.start;
+        let Some(close) = find_matching_brace(self.src, open) else {
+            return Err(ParseError {
+                message: "unclosed closure".into(),
+                span: Span::new(open, self.src.len()),
+                incomplete: true,
+            });
+        };
+        if !self.peek().is_op("|") {
+            return self.error("expected '|' to start closure parameters");
+        }
+        self.next();
+        let mut params = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.peek().is_op("|") {
+                break;
+            }
+            params.push(self.expect_ident("closure parameter")?);
+            self.skip_newlines();
+            if self.peek().is_punct(",") {
+                self.next();
+                continue;
+            }
+        }
+        if !self.peek().is_op("|") {
+            return self.error("expected '|' to close closure parameters");
+        }
+        let header_close = self.next();
+        if header_close.span.end > close {
+            return Err(ParseError {
+                message: "malformed closure header".into(),
+                span: open_span,
+                incomplete: false,
+            });
+        }
+        let body_src = &self.src[header_close.span.end..close];
+        let body = parse_program_mode(body_src, Mode::ExprFirst)?;
+        while !self.at_end() && self.peek().span.start <= close {
+            self.i += 1;
+        }
+        let end = close + 1;
+        Ok(Expr::new(
+            ExprKind::Closure {
+                params,
+                body: Rc::new(body),
+            },
+            Span::new(open, end),
+        ))
+    }
+
+    fn parse_map(&mut self, open_span: Span) -> Result<Expr, ParseError> {
+        let mut pairs = Vec::new();
+        self.skip_newlines();
+        while !self.peek().is_punct("}") {
+            if self.at_end() {
+                return Err(ParseError {
+                    message: "unclosed map literal".into(),
+                    span: Span::new(open_span.start, self.src.len()),
+                    incomplete: true,
+                });
+            }
+            let key_tok = self.next();
+            let key = match key_tok.kind {
+                TokenKind::Ident => key_tok.text.clone(),
+                TokenKind::Str => decode_plain_string(&key_tok.text),
+                _ => {
+                    return Err(ParseError {
+                        message: "map keys must be identifiers or strings".into(),
+                        span: key_tok.span,
+                        incomplete: false,
+                    });
+                }
+            };
+            self.expect_punct(":")?;
+            let value = self.parse_expr(0)?;
+            pairs.push((key, value));
+            self.skip_newlines();
+            if self.peek().is_punct(",") {
+                self.next();
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+        let close = self.expect_punct("}")?;
+        Ok(Expr::new(
+            ExprKind::Map(pairs),
+            Span::new(open_span.start, close.span.end),
+        ))
+    }
+}
+
+/// Strip quotes from a simple map-key string without evaluation.
+fn decode_plain_string(raw: &str) -> String {
+    if raw.len() >= 2 {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Parse one statement string at top level.
+pub fn parse_statement(src: &str) -> Result<Stmt, ParseError> {
+    parse_statement_mode(src, Mode::CommandFirst)
+}
+
+fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
+    let source = src.trim();
+    if source.is_empty() {
+        return Ok(Stmt::Expr(Expr::new(ExprKind::Nil, Span::default())));
+    }
+    let word = first_word(source);
+    if STATEMENT_KEYWORDS.contains(&word) && !looks_like_assignment(source) {
+        let mut parser = Parser::new(source)?;
+        let stmt = parser.parse_statement()?;
+        parser.expect_end()?;
+        return Ok(stmt);
+    }
+    if looks_like_assignment(source) {
+        let mut parser = Parser::new(source)?;
+        let stmt = parser.parse_statement()?;
+        parser.expect_end()?;
+        return Ok(stmt);
+    }
+    if mode == Mode::ExprFirst && !has_flag_argument(source) {
+        // A bare builtin name in a block is still a command (`pwd`, `env`).
+        let bare_builtin =
+            first_word(source) == source && crate::lang::builtins::is_command_builtin(source);
+        if !bare_builtin {
+            if let Ok(mut parser) = Parser::new(source) {
+                match parser.parse_expr(0).and_then(|e| {
+                    parser.expect_end()?;
+                    Ok(e)
+                }) {
+                    Ok(expr) => return Ok(Stmt::Expr(expr)),
+                    Err(e) if e.incomplete => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+    } else if mode == Mode::CommandFirst && looks_like_expression(source) {
+        // A statement starting with a digit, quote, `!` or `-` is an
+        // expression even when it contains `&&`/`||`; a statement starting
+        // with `name(` + a top-level pipe (`ls(...) | where`) is a pipeline.
+        let unambiguous_expr = matches!(
+            source.as_bytes().first(),
+            Some(b'0'..=b'9' | b'"' | b'\'' | b'!' | b'-')
+        );
+        if unambiguous_expr || !has_top_level_command_operator(source) {
+            let mut parser = Parser::new(source)?;
+            let expr = parser.parse_expr(0)?;
+            parser.expect_end()?;
+            return Ok(Stmt::Expr(expr));
+        }
+    }
+    // Command line: let the command parser decide.
+    match cmdline::parse_command_line(source) {
+        Ok(line) => Ok(Stmt::Command(line)),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exprs(src: &str) -> Vec<Expr> {
+        parse_program(src)
+            .unwrap()
+            .stmts
+            .into_iter()
+            .map(|s| match s {
+                Stmt::Expr(e) => e,
+                other => panic!("expected expr, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn splits_statements_and_quotes() {
+        assert_eq!(
+            split_statements("print(1); print(2)"),
+            ["print(1)", "print(2)"]
+        );
+        assert_eq!(split_statements("echo \"a;b\""), ["echo \"a;b\""]);
+        assert_eq!(
+            split_statements("fn f() {\n print(1)\n print(2)\n}\nprint(3)"),
+            ["fn f() {\n print(1)\n print(2)\n}", "print(3)"]
+        );
+        assert_eq!(
+            split_statements("ls |\n where { |x| x == 1 }"),
+            ["ls |\n where { |x| x == 1 }"]
+        );
+        assert_eq!(
+            split_statements("print(\"a # b\") # c"),
+            ["print(\"a # b\")"]
+        );
+        assert_eq!(
+            split_statements("echo hi # comment\nprint(1)"),
+            ["echo hi", "print(1)"]
+        );
+    }
+
+    #[test]
+    fn assignment_vs_command() {
+        let stmts = parse_program("x = 1\nls -la\necho hi").unwrap().stmts;
+        assert!(matches!(stmts[0], Stmt::Assign { .. }));
+        assert!(matches!(stmts[1], Stmt::Command(_)));
+        assert!(matches!(stmts[2], Stmt::Command(_)));
+    }
+
+    #[test]
+    fn expression_precedence() {
+        let p = parse_program("1 + 2 * 3 ** 2").unwrap();
+        let Stmt::Expr(e) = &p.stmts[0] else { panic!() };
+        let ExprKind::Binary { op, right, .. } = &e.kind else {
+            panic!()
+        };
+        assert_eq!(*op, BinOp::Add);
+        let ExprKind::Binary { op, right, .. } = &right.kind else {
+            panic!()
+        };
+        assert_eq!(*op, BinOp::Mul);
+        let ExprKind::Binary { op, .. } = &right.kind else {
+            panic!()
+        };
+        assert_eq!(*op, BinOp::Pow);
+    }
+
+    #[test]
+    fn right_assoc_power_and_unary() {
+        let e = &exprs("2 ** 3 ** 2")[0];
+        let ExprKind::Binary { op, right, .. } = &e.kind else {
+            panic!()
+        };
+        assert_eq!(*op, BinOp::Pow);
+        assert!(matches!(
+            right.kind,
+            ExprKind::Binary { op: BinOp::Pow, .. }
+        ));
+        let e = &exprs("-x[0]")[0];
+        assert!(matches!(e.kind, ExprKind::Unary { op: UnOp::Neg, .. }));
+    }
+
+    #[test]
+    fn postfix_calls_index_field() {
+        let e = &exprs("foo(1, [2], m.key)[0].name")[0];
+        let ExprKind::Field { field, target } = &e.kind else {
+            panic!()
+        };
+        assert_eq!(field, "name");
+        assert!(matches!(target.kind, ExprKind::Index { .. }));
+    }
+
+    #[test]
+    fn parses_keyword_statements() {
+        let p = parse_program(
+            r#"
+            let x = 1 + 2
+            fn hi(name) { print("hi {name}") }
+            if x > 1 { print("big") } else if x == 1 { print("one") } else { print("small") }
+            for i in range(0, 2) { print(i) }
+            while x > 0 { x = x - 1 }
+            return x
+            "#,
+        )
+        .unwrap();
+        assert_eq!(p.stmts.len(), 6);
+        assert!(matches!(p.stmts[0], Stmt::Let { .. }));
+        match &p.stmts[1] {
+            Stmt::Fn {
+                name, params, body, ..
+            } => {
+                assert_eq!(name, "hi");
+                assert_eq!(params.as_slice(), ["name"]);
+                assert_eq!(body.stmts.len(), 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &p.stmts[2] {
+            Stmt::If {
+                branches,
+                else_body,
+                ..
+            } => {
+                assert_eq!(branches.len(), 2);
+                assert!(else_body.is_some());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(p.stmts[3], Stmt::For { .. }));
+        assert!(matches!(p.stmts[4], Stmt::While { .. }));
+        assert!(matches!(p.stmts[5], Stmt::Return(Some(_))));
+    }
+
+    #[test]
+    fn commands_inside_blocks() {
+        let p = parse_program("for i in [1, 2] { echo hi; print(i) }").unwrap();
+        let Stmt::For { body, .. } = &p.stmts[0] else {
+            panic!()
+        };
+        assert_eq!(body.stmts.len(), 2);
+        assert!(matches!(body.stmts[0], Stmt::Command(_)));
+        assert!(matches!(body.stmts[1], Stmt::Expr(_)));
+    }
+
+    #[test]
+    fn closures_and_maps() {
+        let p = parse_program("let f = { |x| x * 2 }").unwrap();
+        let Stmt::Let { expr, .. } = &p.stmts[0] else {
+            panic!()
+        };
+        assert!(matches!(expr.kind, ExprKind::Closure { .. }));
+
+        let e = &exprs("{\"a\": 1, b: [2, 3]}")[0];
+        let ExprKind::Map(pairs) = &e.kind else {
+            panic!()
+        };
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].0, "a");
+        let e = &exprs("{}")[0];
+        assert!(matches!(e.kind, ExprKind::Map(ref m) if m.is_empty()));
+    }
+
+    #[test]
+    fn nested_closure_body_allows_statements() {
+        // `each { ... }` is a command with a block argument; the closure body
+        // is parsed as a full program so commands and `let` both work.
+        let p = parse_program("each { |x| let y = x + 1; print(y) }").unwrap();
+        let Stmt::Command(line) = &p.stmts[0] else {
+            panic!()
+        };
+        let Stage::Command(cmd) = &line.items[0].pipeline.stages[0] else {
+            panic!()
+        };
+        let block = &cmd.words[1].raw;
+        assert!(block.starts_with("{ |x|"));
+        // And a closure used as an expression can contain statements too.
+        let p = parse_program("let f = { |x| let y = x + 1; y * 2 }").unwrap();
+        let Stmt::Let { expr, .. } = &p.stmts[0] else {
+            panic!()
+        };
+        let ExprKind::Closure { body, .. } = &expr.kind else {
+            panic!()
+        };
+        assert_eq!(body.stmts.len(), 2);
+    }
+
+    #[test]
+    fn completeness_rules() {
+        assert!(is_complete("print(1)"));
+        assert!(is_complete("if x { print(1) }"));
+        assert!(is_complete("echo hi"));
+        assert!(is_complete("ls -la | grep x"));
+        for src in [
+            "print(",
+            "\"hello",
+            "'hello",
+            "if x {",
+            "fn f(a) {",
+            "let x =",
+            "ls |",
+            "echo hi &&",
+            "where { |x|",
+            "x = 1 +",
+        ] {
+            assert_eq!(
+                completeness(src),
+                Completeness::Incomplete,
+                "should be incomplete: {src:?}"
+            );
+        }
+        // Invalid but complete-looking input submits and reports an error.
+        assert_eq!(completeness("let = 3"), Completeness::Complete);
+        assert_eq!(completeness(""), Completeness::Complete);
+    }
+
+    #[test]
+    fn malformed_input_returns_errors_not_panics() {
+        for src in [
+            "1 +",
+            "let 1 = 2",
+            "if { }",
+            "fn () {}",
+            "for x in { }",
+            "while { }",
+            "}",
+            "]",
+            "foo[",
+            "{\"a\":}",
+            "print(1))",
+            "a = = b",
+            "1 2",
+            "\u{0}\u{1}",
+        ] {
+            let _ = parse_program(src);
+        }
+    }
+
+    #[test]
+    fn adversarial_token_soup_never_panics() {
+        // Deterministic pseudo-random combinations of tricky tokens exercise the
+        // parser, statement splitter and completeness checker for panics/hangs.
+        const TOKENS: &[&str] = &[
+            "let",
+            "fn",
+            "if",
+            "else",
+            "for",
+            "while",
+            "return",
+            "break",
+            "continue",
+            "x",
+            "y",
+            "=",
+            "==",
+            "(",
+            ")",
+            "[",
+            "]",
+            "{",
+            "}",
+            "|",
+            "||",
+            "&&",
+            ";",
+            "\n",
+            "\"",
+            "'",
+            "'s'",
+            "\"s\"",
+            "{ |x| x }",
+            "1",
+            "1.5",
+            "$x",
+            ".",
+            ":",
+            ",",
+            "+",
+            "-",
+            "*",
+            "/",
+            "%",
+            "!",
+            ">",
+            ">>",
+            "<",
+            "2>",
+            "#c",
+            "\\",
+            " ",
+            "@",
+            "\u{0}",
+            "é",
+            "..",
+            "**",
+        ];
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let n = (next() % 24) as usize;
+            let mut s = String::new();
+            for _ in 0..n {
+                s.push_str(TOKENS[(next() as usize) % TOKENS.len()]);
+                if next() % 3 == 0 {
+                    s.push(' ');
+                }
+            }
+            let _ = completeness(&s);
+            let _ = parse_program(&s);
+            let _ = parse_expression(&s);
+        }
+    }
+
+    #[test]
+    fn line_continuations_stay_one_statement() {
+        let stmts = split_statements("echo a \\\nb");
+        assert_eq!(stmts.len(), 1);
+        let line = cmdline::parse_command_line(stmts[0]).unwrap();
+        let Stage::Command(cmd) = &line.items[0].pipeline.stages[0] else {
+            panic!()
+        };
+        assert_eq!(cmd.words.len(), 3);
+        assert_eq!(cmd.words[1].raw, "a");
+    }
+}

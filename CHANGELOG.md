@@ -1,5 +1,106 @@
 # Changelog — rsh
 
+All notable user-visible changes are recorded here. Versions follow
+[Semantic Versioning](https://semver.org/).
+
+## 1.0.0 — 2026-12-25
+
+Complete native rewrite in Rust. `rsh` is now a single compiled binary; Python
+and prompt_toolkit are no longer required. `reichsh` is the interactive front
+end of the same binary (installed as an `rsh` symlink).
+
+### Added
+
+- Native language runtime: values (nil, bool, int, float, string, list, map,
+  function/closure), lexical environments, `let`, assignment, `fn`, closures,
+  `if`/`else if`/`else`, `for`, `while`, `return`, `break`, `continue`,
+  operators, indexing/field access, interpolation (`{expr}`, `$NAME`, `${NAME}`,
+  `$?`, `$$`) and an error-tolerant lexer/parser with shared completeness
+  checking.
+- Native command execution with **no bash in the command path**: PATH lookup,
+  direct `fork`/`exec`, exit statuses (127 not found, 126 permission denied),
+  real OS pipelines with close-on-exec pipes, `&&`/`||` chains, per-pipeline
+  background `&`, and value/mixed pipelines where external stdout becomes a
+  list of lines.
+- Redirections `>`, `>>`, `<`, `2>`, `2>>` for external commands and builtins
+  (including builtin stdout capture); tilde expansion and globbing of unquoted
+  `*`, `?`, `[...]` with dotfile rules; `^cmd` to force an external binary.
+- Builtins: `alias`, `bg`, `cd`, `disown`, `each`, `echo`, `env`, `exit`,
+  `export`, `fg`, `first`, `help`, `jobs`, `json`, `last`, `len`, `map`, `open`,
+  `print`, `prompt`, `pwd`, `quit`, `save`, `skip`, `sort`, `source`, `take`,
+  `unalias`, `unset`, `wait`, `where`, plus expression functions `print`, `len`,
+  `str`, `int`, `float`, `range`, `ls`, `cat`, `exists`, `env`, `read`, `join`,
+  `split`, `trim`, `upper`, `lower`, `keys`, `values`, `type`, `first`, `last`,
+  `take`, `skip`, `map`, `where`, `each`, `sort`, `json`, `open`, `save`.
+- Interactive job control: process groups, `tcsetpgrp` handoff, terminal
+  attribute save/restore, `Ctrl-C`, `Ctrl-Z`, `jobs`, `fg`, `bg`, `wait`,
+  `disown`, and non-blocking job reaping before each prompt.
+- reedline-based interactive editor: rsh syntax highlighting, history
+  autosuggestions, Tab completion menu (builtins, keywords, aliases, user
+  functions, PATH executables with directories, variables, git
+  subcommands/branches, paths), `Ctrl-R` incremental history search, parser
+  multiline validation, Alt+Enter newline, file-backed history, history
+  exclusion for leading-space commands, Emacs keybindings, undo/redo,
+  selections, bracketed paste and auto-pairs.
+- powerlevel10k-style prompt engine: `rainbow`, `powerline`, `minimal` and
+  `plain` themes; `nerd`/`unicode`/`ascii` glyph sets; 256-colour ANSI with
+  `NO_COLOR`/`TERM=dumb` handling; left and right prompt; segments `status`,
+  `exit`, `duration`, `user`, `host`, `path`, `git`, `time`, `battery`, `jobs`,
+  `ssh`, `venv`; transient prompt, continuation and history-search indicators.
+- Asynchronous prompt facts: git (`status --porcelain=v2 --branch --show-stash
+  --no-optional-locks`, 2 s timeout) and battery run in a worker thread; the
+  prompt paints immediately and is repainted in place through reedline's
+  `RepaintSignal` when results arrive. The clock repaints once per minute while
+  idle.
+- `prompt` settings: `show`, `segments`, `rsegments`, `theme`, `glyphs`,
+  `symbol`, `time`, `battery`, `duration`, `transient`, `instant`,
+  `duration-min`, plus `user@host` shorthand.
+- CLI: `rsh -c`, script files, stdin scripts, interactive REPL, `-i`,
+  `--version`, `--help`, proper exit statuses; `-c` echoes a final non-nil
+  expression value like the REPL.
+- Packaging and documentation: `install.sh` (with `PREFIX`/`DESTDIR`),
+  rewritten `PKGBUILD` (no Python dependency), README, AGENTS.md, VERSION,
+  benchmark script, unit tests, CLI integration tests, PTY interactive tests,
+  slow-git responsiveness test and ignored performance tests.
+
+### Changed
+
+- Command failures now print a diagnostic and set the status instead of
+  aborting the whole script (shell semantics). Language errors still abort the
+  current source.
+- The final value of every command pipeline is printed when non-nil; top-level
+  expression values echo in the REPL and in `-c` mode (scripts still do not
+  echo a final expression value).
+- In command position `true`/`false` run the commands so `$?`, `&&` and `||`
+  behave like a shell; wrap in parentheses or use `print(...)` to echo a value.
+- `sort` and `env` with command-line arguments invoke the external utilities;
+  with no arguments (or a `sort` block) they remain the structured builtins.
+  Use `^sort` / `^env` to always force the external binary.
+- Aliases expand only in interactive shells. Scripts should use functions.
+- No default aliases are predefined (`ls`→`rls` etc. removed).
+- `~/.config/reichsh/config.toml` is no longer read; prompt configuration lives
+  in `~/.rshrc` as `prompt ...` commands.
+- Interactive prompts use the same rc file order as 0.2.x; legacy filenames
+  remain fallbacks.
+
+### Removed
+
+- Python implementation (`rsh/`, `bin/rsh`, Python tests), prompt_toolkit
+  dependency and the bash execution backend.
+- v0 limitations that no longer apply: synchronous git lookup in the prompt,
+  no job control, no `&&`/`||`/globbing/background support.
+
+### Known limitations (1.0)
+
+- No command substitution `$(...)`, subshells `( ... )`, process substitution
+  or fd duplication `2>&1` syntax yet.
+- `Ctrl-Z` is not supported for a captured external command inside a mixed
+  pipeline (`cat | where { ... }`); direct external pipelines support it fully.
+- No bash/POSIX syntax compatibility; run bash scripts with `bash`.
+- Vi/Helix edit modes exist in reedline but are not yet selectable from rsh
+  configuration.
+- Linux is the supported platform for 1.0.
+
 ## 0.2.2 — 2026-12-13
 
 - Canonical rc file is **`~/.rshrc`**, with system defaults in

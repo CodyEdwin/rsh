@@ -1,102 +1,464 @@
 # rsh
 
-The **rsh** language and `reichsh` — the ReichArch shell.
-
-rsh is a small, structured shell language:
-
-- values, not just text: numbers, strings, lists, maps, booleans
-- `let`, `fn`, `if` / `for` / `while`, closures `{ |x| ... }`
-- string interpolation: `"hello {name}"`
-- pipelines over values: `ls("/etc") | where { |f| "os-release" in f }`
-- external commands still work, with bash as the execution backend (v0)
-- interactive `reichsh` built on prompt_toolkit: syntax highlighting, history
-  suggestions, completion menu, status toolbar, and a custom prompt with
-  status/user@host/path/git/duration plus a right prompt (clock, battery)
-
-## Install
+**rsh** is a fast, structured shell written in Rust. `rsh` is the language and
+non-interactive runner; `reichsh` is the interactive front end (the same
+binary, also installed as a `reichsh` symlink). It started as a rewrite of the
+Python `rsh` 0.2.x shell: startup and typing are now measured in milliseconds,
+external commands are executed natively, and there is no Python or bash in the
+normal execution path.
 
 ```sh
-git clone https://github.com/CodyEdwin/rsh
-cd rsh
-sudo ./install.sh          # /usr/local
-```
-
-Arch Linux: `makepkg -si`.
-
-Then:
-
-```sh
-rsh -c 'let x = 1 + 2; print("x={x}")'
+rsh -c 'print("hello from rsh")'
 rsh script.rsh
-reichsh                    # interactive
+rsh                 # interactive reichsh
 ```
 
-## Examples
+## Highlights
+
+- **Structured language** — values (numbers, strings, lists, maps, closures),
+  `let`, `fn`, `if`/`for`/`while`, closures, string interpolation, and pipelines
+  over values as well as processes.
+- **Native execution** — external commands are resolved against `PATH` and
+  spawned directly (`fork`/`exec`). Pure external pipelines are real OS
+  pipelines with `O_CLOEXEC` pipes and process-group job control. Bash is only
+  used when you explicitly run `bash` or a `.sh` script.
+- **ble.sh-class line editor** — built on [reedline](https://github.com/nushell/reedline):
+  syntax highlighting, inline history autosuggestions, a completion menu for
+  commands/builtins/keywords/aliases/functions/variables/git branches/paths,
+  `Ctrl-R` incremental history search, parser-driven multiline editing,
+  undo/redo, selection, clipboard, bracketed paste, auto-pairs and persistent
+  file-backed history (Emacs keybindings by default).
+- **powerlevel10k-style prompt** — themed rainbow / powerline / minimal / plain
+  prompts, left and right sides, Nerd Font / Unicode / ASCII fallbacks, status,
+  duration, user@host, smart path, git branch and change counts, battery, clock,
+  jobs, SSH and virtualenv segments. Slow data (git, battery) is computed in a
+  background worker and repainted in place; it never blocks typing.
+- **Interactive job control** — `Ctrl-C`, `Ctrl-Z`, `jobs`, `fg`, `bg`, `wait`,
+  `disown`, background `&` (including `sleep 1 & wait` on one line), and
+  terminal ownership via `tcsetpgrp`.
+- **One small binary** — about 1.8 MB stripped, no runtime interpreter.
+
+Measured on the development machine (release build, see [Benchmarks](#benchmarks)):
+
+| Metric | Result |
+| --- | --- |
+| `rsh -c exit` startup | median 1.11 ms, p95 1.94 ms |
+| Interactive first prompt (empty dir) | median 10.85 ms, p95 12.73 ms |
+| Interactive first prompt with aliases/rc/powerline config | median 10.86 ms, p95 12.20 ms |
+| Slow `git` shim (1.5 s): first prompt | under 0.9 s (prompt paints before git returns) |
+| Slow `git` shim: typing a command while git is blocked | under 0.8 s; branch appears via live repaint |
+| Release binary | 1.8 MB, stripped |
+
+## Installation
+
+### From source
+
+Requirements: Linux (Arch Linux is the primary target), Rust stable with Cargo
+(edition 2024; developed with Rust 1.101), a C toolchain for the `libc`/`nix`
+crates.
+
+```sh
+cargo build --release
+./target/release/rsh --version
+```
+
+Install system-wide (default `PREFIX=/usr/local`; `DESTDIR` is honored):
+
+```sh
+./install.sh                 # builds if needed, installs rsh + reichsh symlink
+PREFIX=$HOME/.local ./install.sh
+```
+
+### Arch Linux
+
+```sh
+makepkg -si                  # uses PKGBUILD in this repository
+```
+
+The package installs `/usr/bin/rsh` and the `/usr/bin/reichsh` symlink. It has
+no Python dependency.
+
+## Quick tour
 
 ```rsh
-let name = "reich"
-print("hello {name}")
+# Values and interpolation
+let name = "rsh"
+print("hello {name}, 1 + 2 = {1 + 2}")
 
-fn hi(who) { print("hi {who}") }
-for f in ls("/etc") {
-    if "release" in f { hi(f) }
-}
+# Functions and closures
+fn fact(n) { if n <= 1 { return 1 }; n * fact(n - 1) }
+let double = { |x| x * 2 }
+print(fact(6), double(21))
 
-ls("/etc") | where { |f| "os-release" in f } | each { |f| print(f) }
+# Control flow
+for x in range(1, 5) { if x % 2 == 0 { print("even: {x}") } }
 
+# Structured pipelines over values
+ls("/etc") | where { |f| "release" in f } | each { |f| print(f) }
+
+# External commands, pipes and redirections
 ls -la /etc | where { |l| "os-release" in l } | each { |l| print(l) }
+echo "a b c" | tr " " "\n" | sort -r
+echo data > out.txt; cat out.txt; echo more >> out.txt
+
+# Conditionals, background jobs and exit statuses
+definitely_not_a_command || echo "fallback runs"
+sleep 1 & wait; echo done
 ```
 
-Flags in external commands are passed through; `^cmd` forces the external
-binary even if a same-named builtin exists.
+Try `help` inside the shell for a compact reference.
 
-## Configuration (rc files)
+## Language reference
 
-rsh reads, in order:
+### Values
+
+`nil`, `true`, `false`, integers (`42`), floats (`1.5`), strings (`"..."` or
+`'...'`), lists (`[1, 2, 3]`), maps (`{name: "rsh", ok: true}`) and functions /
+closures.
+
+- Double-quoted strings interpolate: `"hello {name}"`, `"sum = {a + b}"`,
+  `"home = $HOME"`, `"${HOME}/bin"`; escapes `\n \t \r \\ \" \{ \$`.
+- Single-quoted strings are literal: `'no {interp} $here'`.
+- Lists and maps are immutable values; `+` concatenates lists, strings and
+  numbers. Maps preserve insertion order for display.
+- Indexing: `xs[0]`, `xs[-1]`, `"héllo"[1]`, `m["key"]`; field access
+  `m.key` returns `nil` when missing. Out-of-range or missing keys are runtime
+  errors for indexing.
+- Operators: arithmetic `+ - * / % **`, comparison `== != < <= > >=`,
+  membership `in`, ranges `a..b` (inclusive), logic `and`/`or`/`not`,
+  `&&`/`||`/`!` in expressions, string/list repetition with `*`.
+
+### Statements
+
+```rsh
+let x = 1            # bind in the current scope
+x = x + 1            # assign (updates the nearest existing binding, or defines)
+fn add(a, b) { a + b }
+if cond { ... } else if other { ... } else { ... }
+for item in iterable { ... }
+while cond { ... }
+return value
+break
+continue
+```
+
+`if`/`for`/`while`/function bodies create child scopes. `return` inside a
+function or closure returns its value; `break`/`continue` work in loops.
+Iterables are lists, strings (characters), maps (keys) and `nil` (nothing).
+
+### Commands and pipelines
+
+A statement that is not a keyword, assignment or expression is a command line:
+
+- words, `'single'` and `"double"` quotes, backslash escapes, `$NAME`,
+  `${NAME}`, `$?` (last exit status), `$$` (pid), `{expr}` inside double quotes
+- tilde expansion (`~`, `~/dir`), globbing of unquoted `*`, `?`, `[...]`
+  (dotfiles require an explicit leading dot; no match keeps the pattern)
+- variables are **not** word-split; each shell word stays one argument
+- redirections: `>` `>>` `<` `2>` `2>>` (attached or spaced); fd duplication
+  such as `2>&1`, command substitution and subshells are not supported in v1
+- `|` pipelines, `&&` / `||` chains, `;` and newline separators, trailing `&`
+  for background jobs (`cmd1 & cmd2` works; each `&` backgrounds its pipeline)
+- `^cmd` forces the external binary even when a builtin has the same name
+  (e.g. `^sort -r`)
+
+Pipelines are either **pure external** (real OS pipes, direct terminal I/O,
+job control) or **value pipelines** when any stage is a builtin or rsh
+expression. In a value pipeline an external command's stdout becomes a list of
+lines, and the final value is printed when it is not `nil`; builtins such as
+`echo` feed their output to the next stage. The final value of each command
+pipeline is printed, whether or not more statements follow.
+
+Builtin commands and expression functions can both be used as stages:
+
+```rsh
+ls("/etc") | where { |f| "os-release" in f } | each { |f| print(f) }
+range(1, 4) | map { |x| x * 2 } | each { |x| print(x) }
+```
+
+`sort` and `env` are hybrid names: with no arguments (or a `sort` block) they
+are the rsh builtins over pipeline values; with arguments they are the external
+tools (`sort -r file`, `env VAR=1 cmd`). Use `^sort` / `^env` to always mean the
+external utility.
+
+### Builtins
+
+Command builtins: `alias`, `bg`, `cd`, `disown`, `each`, `echo`, `env`, `exit`,
+`export`, `fg`, `first`, `help`, `jobs`, `json`, `last`, `len`, `map`, `open`,
+`print`, `prompt`, `pwd`, `quit`, `save`, `skip`, `sort`, `source`, `take`,
+`unalias`, `unset`, `wait`, `where`.
+
+Expression builtins: `print`, `len`, `str`, `int`, `float`, `range`, `ls`,
+`cat`, `exists`, `env`, `read`, `join`, `split`, `trim`, `upper`, `lower`,
+`keys`, `values`, `type`, `first`, `last`, `take`, `skip`, `map`, `where`,
+`each`, `sort`, `json`, `open`, `save`.
+
+Examples:
+
+```rsh
+print(join(map([1, 2, 3], { |x| x * 10 }), ","))   # 10,20,30
+print(join(sort(["bbb", "a", "cc"], { |s| len(s) }), " "))  # a cc bbb
+let saved = json({name: "rsh", ok: true})
+save("data.json", saved)
+```
+
+`source FILE` evaluates another rsh file in the current environment. `export`
+updates the process environment for children; `unset` removes it. `alias` /
+`unalias` affect interactive command expansion (scripts use functions or plain
+commands). `exit [CODE]` and `quit` stop the shell with the given status (or the
+last status).
+
+### Aliases and rc files
+
+Interactive shells source, in order:
 
 1. `/etc/rsh/rshrc`
 2. `~/.rshrc`
-3. `~/.config/rsh/rc.d/*.rsh` (sorted)
+3. legacy names: `/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh`,
+   `/etc/rsh/reichrc.rsh`, `~/.config/rsh/reichrc.rsh`, `~/.reichrc.rsh`
+4. `~/.config/rsh/rc.d/*.rsh` (sorted)
 
-(`/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh` and the short-lived
-`reichrc.rsh` names are read as legacy fallbacks.)
-
-They are normal rsh scripts:
+They are ordinary rsh scripts:
 
 ```rsh
 alias gs='git status'
-alias ll='rls -l'
+alias ll='ls -l'
 export EDITOR=vim
-prompt segments status user path git
-prompt battery off
-prompt symbol 'λ'
+prompt segments status user path git duration
+prompt rsegments time battery
+prompt theme powerline
+prompt glyphs nerd
+prompt symbol '❯'
+prompt transient on
 ```
 
-`alias`/`unalias`, `export`/`unset`, `source FILE` and `prompt` are builtins.
-Prompt changes apply live; rc files load only for interactive shells
-(`rsh -c` and scripts stay clean).
+The old `~/.config/reichsh/config.toml` is no longer read; migrate its
+`[prompt]` settings to `prompt ...` lines in `~/.rshrc`. Non-interactive modes
+(`-c`, scripts, stdin) do not load rc files.
+
+### Job control and statuses
+
+Interactive external pipelines run in their own process group with the terminal
+handed over (`tcsetpgrp`), and the shell restores terminal attributes and
+ownership when a job exits or stops. `Ctrl-C` interrupts the foreground job
+(status `128 + SIGINT` = `130`); `Ctrl-Z` stops it and records a job. `jobs`
+marks the current (`+`) and previous (`-`) jobs, `fg [%N]` resumes in the
+foreground, `bg [%N]` continues in the background, `wait [job...]` waits and
+collects statuses, and `disown [-a|job]` forgets jobs without killing them.
+`$?` / the prompt status segment show the last command's status.
+
+In scripts and `-c` mode there is no separate foreground process group; Ctrl-C
+from a terminal signals the whole process group, as in other shells. A failing
+command inside a script prints a diagnostic and sets the status, then execution
+continues with the next statement (use `&&`, `||` or `exit` for control flow).
+
+## Interactive usage
+
+- **Tab** opens the completion menu; a second Tab moves to the next candidate;
+  **Enter** accepts the selection. Candidates cover builtins, keywords, aliases,
+  user functions, `PATH` executables (with their directory as description),
+  `$variables`, git subcommands/branches, and files/directories. Directories get
+  a trailing `/` and no space; hidden files require an explicit `.` prefix.
+- **Inline history hint** — typing the start of a previous command shows the
+  rest in grey; `Ctrl-F` / `Alt-F` accepts the hint (or a word).
+- **Ctrl-R** — incremental history search with a `(reverse-search: …)` prompt.
+- **Multiline editing** — Enter on an incomplete construct (`{`, `(`, quote,
+  dangling `|`/`&&`, `if x`, …) continues on the next line with a continuation
+  indicator; the closing token submits. `Alt-Enter` inserts a newline explicitly.
+- **History** is stored at `~/.local/share/reichsh/history` (override with
+  `RSH_HISTORY_FILE`); commands starting with a space are not recorded.
+- **Editing** uses Emacs bindings, undo/redo, selections, bracketed paste,
+  auto-pairs and abbreviations. reedline also ships Vi and Helix modes; they are
+  not yet wired to rc settings in rsh.
+- `:q`, `exit`, `quit` or `Ctrl-D` on an empty line leave the shell. `Ctrl-C`
+  at an empty prompt sets status `130` without exiting.
+
+## Prompt guide
+
+The prompt is configured live with the `prompt` builtin (settings apply from
+the next prompt; rc files can use the same syntax):
+
+| Setting | Values | Notes |
+| --- | --- | --- |
+| `prompt` / `prompt show` | — | print the full JSON configuration |
+| `prompt segments ...` | see below | left prompt, in order; no args prints current |
+| `prompt rsegments ...` | see below | right prompt, in order |
+| `prompt theme ...` | `rainbow` (default), `powerline`, `minimal`, `plain` | rainbow = coloured text, powerline = coloured blocks with arrows |
+| `prompt glyphs ...` | `nerd`, `unicode` (default), `ascii` | icon set / fallback |
+| `prompt symbol TEXT` | any string | prompt indicator, default `»` |
+| `prompt time on\|off` | toggle | clock segment |
+| `prompt battery on\|off` | toggle | battery segment |
+| `prompt duration on\|off` | toggle | command duration segment |
+| `prompt transient on\|off` | toggle | collapse previous prompts to just the symbol after submitting |
+| `prompt instant on\|off` | toggle | paint cached/empty prompt immediately; async facts fill in |
+| `prompt duration-min SECS` | number ≥ 0 | threshold for showing duration (default 0.4 s) |
+
+Segments: `status` (only non-zero, e.g. `✘ 130`), `exit` (always shows status),
+`duration` (auto-appended after `duration-min` if not listed), `user`
+(`user@host`, or just the user when `host` is listed separately), `host`,
+`path` (home as `~`, deep paths as `…/last/three`), `git` (branch/`HEAD@short`,
+ahead/behind, staged `+N`, unstaged `!N`, untracked `?N`, conflicts, stash),
+`time`, `battery` (capacity and charging state, low-battery colour), `jobs`
+(when background/stopped jobs exist), `ssh`, `venv` (basename of
+`$VIRTUAL_ENV`), and `exit` (always shows the status); `cmd` is reserved.
+`prompt segments user@host` is accepted as shorthand for `user host`.
+
+Colours use 256-colour ANSI sequences and are disabled when `NO_COLOR` is set
+or `TERM=dumb`. Rainbow and Minimal colour each segment's foreground; Powerline
+uses background blocks with `\ue0b0`/`▶`/`>` arrows depending on the glyph set.
+`plain` never emits colour.
+
+Git status is read with a single `git status --porcelain=v2 --branch
+--show-stash --no-optional-locks` call (with a 2-second timeout) on a worker
+thread. The prompt paints immediately with the previous snapshot (or no git
+segment for a new directory), and the editor is repainted in place when the
+result arrives (`RepaintSignal`). Changing directory hides the old repository's
+git info immediately; results for a directory you already left are discarded.
+Battery is read from `/sys/class/power_supply`. The clock repaints once per
+minute while idle. Rendering itself is pure and unit-tested with synthetic
+facts, so git/battery can be absent (containers, servers, tests).
+
+## Benchmarks
+
+The benchmark harness builds the release binary and runs timing tests plus the
+slow-git PTY test:
+
+```sh
+./scripts/bench.sh
+```
+
+It covers:
+
+- `rsh -c exit` startup, 60 runs — median/p95 printed and budgeted (< 20 ms)
+- interactive first prompt in an empty directory, 7 runs — median 10.85 ms,
+  p95 12.73 ms (budget < 100 ms)
+- interactive first prompt with a typical rc (aliases, export, powerline
+  config) — median 10.86 ms, p95 12.20 ms (budget < 120 ms)
+- a `git` shim that sleeps 1.5 s: the prompt must appear in under 0.9 s, typed
+  commands must execute in under 0.8 s, and the branch must appear through an
+  in-place repaint within 6 s
+
+These budgets are enforced by `tests/perf.rs` (`#[ignore]`, run by
+`scripts/bench.sh`) and `tests/interactive.rs`. Exact times depend on the
+machine; the numbers above are from the release build on the development
+machine (4 cores, Arch Linux, Rust 1.101).
+
+## Testing and quality
+
+```sh
+cargo test                    # unit + CLI integration + PTY integration
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+./scripts/bench.sh            # ignored performance suites + slow-git test
+```
+
+- Unit tests cover the lexer, parser (including adversarial token soup), command
+  line parser, evaluator, builtins, expansion/globbing, job table, highlighter,
+  prompt rendering, git parser, battery parser, rc loading, completer and
+  prompt worker.
+- `tests/cli.rs` drives the real binary for `-c`, script/stdin modes, README
+  examples, native external execution, real OS pipelines (`yes | head`, 20k-line
+  pipes), redirections, globs, background jobs, statuses and error handling.
+- `tests/interactive.rs` drives the binary on a pseudo-terminal: initial
+  prompt, rc aliases/settings, completion menu and insertion, history hints,
+  `Ctrl-R` search, multiline editing, `Ctrl-C`, `Ctrl-Z` → `jobs` → `bg` →
+  `fg`, background `&`/`wait`, and the slow-git async prompt/repaint test. The
+  PTY harness answers cursor-position queries like a real terminal.
 
 ## Architecture
 
 ```
-bin/rsh          launcher (also works installed as /usr/bin/rsh)
-rsh/lang.py      lexer, parser, evaluator, builtins, command execution
-rsh/prompt.py    prompt segments, git/battery, highlighter, completion words
-rsh/repl.py      prompt_toolkit REPL loop
-rsh/cli.py       -c / script / interactive entry
-tests/           unittest suite + smoke test
+src/
+├─ main.rs            thin entry point
+├─ cli.rs             argument parsing, -c/script/stdin/interactive dispatch
+├─ rc.rs              interactive rc loading
+├─ shell.rs           Shell state: env, aliases, status, jobs, prompt config
+├─ lang/
+│  ├─ ast.rs          AST for expressions, statements and command lines
+│  ├─ lexer.rs        expression lexer with byte spans
+│  ├─ parser.rs       statement/expression parser, splitting, completeness
+│  ├─ cmdline.rs      shell-word/redirection/pipeline/&&/||/& parser
+│  ├─ value.rs        values, functions, lexical environments
+│  ├─ eval.rs         evaluator (control flow, closures, operators)
+│  └─ builtins.rs     native expression functions + command builtins
+├─ exec/
+│  ├─ mod.rs          expansion, planning, native exec, pipelines, redirs
+│  ├─ expand.rs       quotes, variables, tilde, {expr}, globs, blocks
+│  └─ jobs.rs         job table, waits, tcsetpgrp/termios, jobs/fg/bg/wait
+├─ prompt/
+│  ├─ config.rs       PromptConfig + `prompt` settings language
+│  ├─ info.rs         git porcelain v2 + battery parsers (worker-side)
+│  ├─ render.rs       pure segment/theme renderer + indicators
+│  └─ worker.rs       async prompt worker, shared snapshot, repaint wakeup
+└─ ui/
+   ├─ mod.rs          reedline setup, keybindings, REPL loop
+   ├─ prompt.rs       reedline Prompt implementation (normal/transient)
+   ├─ highlight.rs    error-tolerant highlighter
+   └─ completer.rs    native completion (commands, vars, git, paths)
 ```
 
-The language is deliberately split so the parser and evaluator can later be
-replaced (v1: own executor + job control) without touching the prompt UI.
+The language/execution layers do not depend on reedline; `rsh -c` and scripts
+never start the editor or prompt worker. The parser's completeness checker is
+shared by the multiline validator. `cargo build --release` produces a single
+binary; `reichsh` is a symlink.
 
-## Limitations (v0)
+## Migrating from rsh 0.2.x (Python)
 
-- External commands run through bash; shell-specific syntax inside rsh is not
-  interpreted (`&&`, `||`, globbing are passed to the command if legal).
-- No job control or process substitution yet.
-- `rsh -c` does not echo the final value; use `print(...)`.
+What carries over:
+
+- `~/.rshrc` and the rc search order, `alias`/`unalias`, `export`/`unset`,
+  `source`, `prompt segments/symbol/time/battery/duration`
+- language basics: `let`, `fn`, closures, `if`/`else if`/`else`, `for`,
+  `while`, lists/maps, string interpolation, `where`/`each`/`map`/`sort`
+  pipelines, `ls()`/`cat()`/`exists()`/`range()`/`join` etc.
+- history file, command history search and hints
+
+Intentional changes in 1.0:
+
+- No Python or prompt_toolkit; one Rust binary.
+- External commands no longer run through bash. The executor handles quotes,
+  expansion, globs, redirection, pipes, `&&`/`||`, `&` and job control itself.
+  Explicit `bash`/`sh` remains available.
+- Command failures (not found 127, permission denied 126, builtin errors) print
+  a diagnostic and set the status instead of aborting the whole script.
+  Language errors (undefined variable, type errors) still abort the current
+  source.
+- The final value of every command pipeline is printed when non-nil; top-level
+  expression values echo in the REPL and in `-c` mode (scripts still do not echo
+  a final expression value). This makes `echo hi | tr ...; next` behave like a
+  shell.
+- In command position, `true` and `false` run the commands (status semantics);
+  use `(true)` or `print(true)` to see the value. Bare top-level variables like
+  `x` are commands; use `print(x)` or `(x)` to echo a value.
+- `sort`/`env` with arguments invoke the external utilities; with no arguments
+  (or a sort block) they use the structured builtins. `^sort`/`^env` force the
+  external binary.
+- Aliases expand only in interactive shells; use functions in scripts.
+- Default aliases (`ls`→`rls`, …) are gone; no aliases are predefined because
+  they shadow real commands when `rls` is absent.
+- `~/.config/reichsh/config.toml` is no longer read; put `prompt ...` commands
+  in `~/.rshrc`.
+- No command substitution `$(...)`, subshells `( ... )`, process substitution
+  or fd duplication `2>&1` syntax in v1; use pipes, `save`/`open` and
+  `sh -c '…'` where needed.
+- `Ctrl-Z` is fully supported for direct external pipelines and jobs, but not
+  for a captured external command inside a mixed pipeline (an external command
+  feeding a builtin filter such as `cat | where { ... }`); use `Ctrl-C` there.
+- Additional builtins and expression forms: `jobs`, `fg`, `bg`, `wait`,
+  `disown`, `exit`/`quit`, `first`/`last`/`take`/`skip`/`map`/`where`/`each`/
+  `sort`/`json`/`open`/`save` as expression functions, and the `prompt`
+  theme/glyphs/rsegments/transient/instant settings.
+
+Bash scripts are not interpreted by rsh; run them with `bash script.sh` or
+`bash -c '…'`.
+
+## Non-goals for 1.0
+
+Full bash/POSIX syntax compatibility, sourcing `.bashrc`, Windows-native
+support, plugin/package management, an in-process bash-completion bridge, and
+terminal multiplexing. Linux is the target; the POSIX-oriented code may be
+portable to macOS later.
 
 ## License
 
-MIT.
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,206 @@
+//! Command-line entry point: `-c`, scripts, stdin and the interactive REPL.
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+use crate::lang::value::RshError;
+use crate::shell::Shell;
+
+pub const HELP: &str = "\
+rsh — a fast, structured shell with a ble.sh-class editor and p10k-style prompt
+
+USAGE:
+    rsh [OPTIONS] [SCRIPT]
+
+OPTIONS:
+    -c, --command <CODE>   Evaluate CODE and exit
+    -i, --interactive      Force interactive mode
+        --version          Print version and exit
+    -h, --help             Print this help and exit
+
+With no SCRIPT and no -c, rsh reads commands from stdin when it is not a
+terminal, and starts the interactive shell (reichsh) when it is.
+
+EXAMPLES:
+    rsh -c 'print(\"hello\")'
+    rsh script.rsh
+    rsh                          # interactive
+";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mode {
+    Command(String),
+    Script(PathBuf),
+    Stdin,
+    Interactive,
+    Version,
+    Help,
+    Error(String),
+}
+
+/// Parse command-line arguments (without argv[0]).
+pub fn parse_args(args: &[String]) -> Mode {
+    let mut command: Option<String> = None;
+    let mut script: Option<PathBuf> = None;
+    let mut force_interactive = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-c" | "--command" => {
+                let Some(code) = args.get(i + 1) else {
+                    return Mode::Error(format!("{arg} needs a command string"));
+                };
+                command = Some(code.clone());
+                i += 2;
+            }
+            "--version" | "-V" => return Mode::Version,
+            "--help" | "-h" => return Mode::Help,
+            "-i" | "--interactive" => {
+                force_interactive = true;
+                i += 1;
+            }
+            "--" => {
+                if let Some(s) = args.get(i + 1) {
+                    script = Some(PathBuf::from(s));
+                }
+                break;
+            }
+            other if other.starts_with("--command=") => {
+                command = Some(other["--command=".len()..].to_string());
+                i += 1;
+            }
+            other if other.starts_with('-') && other != "-" => {
+                return Mode::Error(format!("unknown option: {other}"));
+            }
+            other => {
+                if script.is_none() {
+                    script = Some(PathBuf::from(other));
+                } else {
+                    return Mode::Error(format!("unexpected argument: {other}"));
+                }
+                i += 1;
+            }
+        }
+    }
+    if let Some(code) = command {
+        return Mode::Command(code);
+    }
+    if let Some(path) = script {
+        return Mode::Script(path);
+    }
+    if force_interactive {
+        return Mode::Interactive;
+    }
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        Mode::Interactive
+    } else {
+        Mode::Stdin
+    }
+}
+
+/// Entry point used by `main`.
+pub fn run(args: &[String]) -> i32 {
+    match parse_args(args) {
+        Mode::Version => {
+            println!("rsh {} ({})", crate::VERSION, crate::INTERACTIVE_NAME);
+            0
+        }
+        Mode::Help => {
+            print!("{HELP}");
+            0
+        }
+        Mode::Error(msg) => {
+            eprintln!("rsh: {msg}");
+            eprintln!("Try 'rsh --help' for more information.");
+            2
+        }
+        Mode::Command(code) => run_noninteractive(&code, true),
+        Mode::Script(path) => match std::fs::read_to_string(&path) {
+            Ok(code) => run_noninteractive(&code, false),
+            Err(e) => {
+                eprintln!("rsh: {}: {e}", path.display());
+                127
+            }
+        },
+        Mode::Stdin => {
+            let mut input = String::new();
+            match std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
+                Ok(_) => run_noninteractive(&input, false),
+                Err(e) => {
+                    eprintln!("rsh: stdin: {e}");
+                    1
+                }
+            }
+        }
+        Mode::Interactive => match crate::ui::run_interactive() {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("rsh: {e}");
+                1
+            }
+        },
+    }
+}
+
+/// Run source non-interactively and return the process exit status. In
+/// `-c` mode a final non-nil value is printed like the interactive REPL does,
+/// so value pipelines (`rsh -c 'ls("/etc") | where ...'`) show their result.
+pub fn run_noninteractive(code: &str, echo_result: bool) -> i32 {
+    let mut shell = Shell::new(false);
+    match shell.run_source(code) {
+        Ok(value) => {
+            if echo_result && !value.is_nil() {
+                println!("{}", value.to_text());
+            }
+            shell.exit_requested.unwrap_or(shell.last_status)
+        }
+        Err(e) => {
+            report_runtime_error(&e);
+            shell.exit_requested.unwrap_or(1)
+        }
+    }
+}
+
+pub fn report_runtime_error(e: &RshError) {
+    match e.span {
+        Some(span) if span.start != 0 || span.end != 0 => {
+            eprintln!("rsh: {} (at byte {})", e.message, span.start)
+        }
+        _ => eprintln!("rsh: {}", e.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_modes() {
+        assert_eq!(
+            parse_args(&args(&["-c", "print(1)"])),
+            Mode::Command("print(1)".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["--command=print(1)"])),
+            Mode::Command("print(1)".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["script.rsh"])),
+            Mode::Script(PathBuf::from("script.rsh"))
+        );
+        assert_eq!(
+            parse_args(&args(&["--", "-odd"])),
+            Mode::Script(PathBuf::from("-odd"))
+        );
+        assert_eq!(parse_args(&args(&["--version"])), Mode::Version);
+        assert_eq!(parse_args(&args(&["-h"])), Mode::Help);
+        assert!(matches!(parse_args(&args(&["-c"])), Mode::Error(_)));
+        assert!(matches!(parse_args(&args(&["--bogus"])), Mode::Error(_)));
+        assert!(matches!(parse_args(&args(&["a", "b"])), Mode::Error(_)));
+    }
+}

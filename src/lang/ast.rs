@@ -1,0 +1,286 @@
+//! Abstract syntax tree shared by the expression parser, the command-line
+//! parser, the evaluator and the editor's syntax highlighter.
+
+use std::rc::Rc;
+
+/// A byte range in the source text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+}
+
+/// A parsed program: a list of statements.
+#[derive(Clone, Debug, Default)]
+pub struct Program {
+    pub stmts: Vec<Stmt>,
+}
+
+/// A statement in the rsh language.
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let {
+        name: String,
+        expr: Expr,
+        span: Span,
+    },
+    Assign {
+        name: String,
+        expr: Expr,
+        span: Span,
+    },
+    Fn {
+        name: String,
+        params: Vec<String>,
+        body: Rc<Program>,
+        span: Span,
+    },
+    If {
+        branches: Vec<(Expr, Program)>,
+        else_body: Option<Program>,
+        span: Span,
+    },
+    For {
+        var: String,
+        iter: Expr,
+        body: Program,
+        span: Span,
+    },
+    While {
+        cond: Expr,
+        body: Program,
+        span: Span,
+    },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Expr(Expr),
+    Command(CommandLine),
+}
+
+/// A chain of command items connected by `;`, `&&`, `||` and `&`.
+#[derive(Clone, Debug, Default)]
+pub struct CommandLine {
+    pub items: Vec<CommandItem>,
+}
+
+/// How a command item is connected to the previous one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Connector {
+    /// `;` or newline: run regardless of the previous status.
+    #[default]
+    Always,
+    /// `&&`: run only when the previous status was zero.
+    And,
+    /// `||`: run only when the previous status was non-zero.
+    Or,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandItem {
+    pub connector: Connector,
+    pub pipeline: Pipeline,
+    /// This pipeline ended in `&` and runs asynchronously.
+    pub background: bool,
+}
+
+/// A pipeline of stages joined by `|`.
+#[derive(Clone, Debug, Default)]
+pub struct Pipeline {
+    pub stages: Vec<Stage>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stage {
+    /// A native rsh expression, e.g. `ls("/etc")` or a literal pipeline.
+    Expr(Expr),
+    /// A command: builtin, user function or external program.
+    Command(CommandStage),
+}
+
+/// One shell command inside a pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct CommandStage {
+    pub words: Vec<Word>,
+    pub redirs: Vec<Redir>,
+    pub span: Span,
+}
+
+/// A shell word. `raw` keeps quotes, escapes and `{ ... }` blocks so the
+/// evaluator can expand it with full knowledge of quoting.
+#[derive(Clone, Debug)]
+pub struct Word {
+    pub raw: String,
+    pub span: Span,
+}
+
+impl Word {
+    pub fn new(raw: impl Into<String>, span: Span) -> Self {
+        Self {
+            raw: raw.into(),
+            span,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirKind {
+    Read,
+    Write,
+    Append,
+    StderrWrite,
+    StderrAppend,
+}
+
+#[derive(Clone, Debug)]
+pub struct Redir {
+    pub kind: RedirKind,
+    pub target: Word,
+    pub span: Span,
+}
+
+/// An expression with its source span.
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+impl Expr {
+    pub fn new(kind: ExprKind, span: Span) -> Self {
+        Self { kind, span }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    /// Raw string literal, including its surrounding quotes. Interpolation and
+    /// escapes are resolved when the literal is evaluated.
+    Str(String),
+    Var(String),
+    List(Vec<Expr>),
+    Map(Vec<(String, Expr)>),
+    Closure {
+        params: Vec<String>,
+        body: Rc<Program>,
+    },
+    Unary {
+        op: UnOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Field {
+        target: Box<Expr>,
+        field: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    Range,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Pow => "**",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::In => "in",
+            BinOp::Range => "..",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+
+    pub fn from_symbol(s: &str) -> Option<Self> {
+        Some(match s {
+            "+" => BinOp::Add,
+            "-" => BinOp::Sub,
+            "*" => BinOp::Mul,
+            "/" => BinOp::Div,
+            "%" => BinOp::Rem,
+            "**" => BinOp::Pow,
+            "==" => BinOp::Eq,
+            "!=" => BinOp::Ne,
+            "<" => BinOp::Lt,
+            "<=" => BinOp::Le,
+            ">" => BinOp::Gt,
+            ">=" => BinOp::Ge,
+            "in" => BinOp::In,
+            ".." => BinOp::Range,
+            "and" | "&&" => BinOp::And,
+            "or" | "||" => BinOp::Or,
+            _ => return None,
+        })
+    }
+
+    /// Binding power; higher binds tighter.
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinOp::Or => 1,
+            BinOp::And => 2,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::In => 3,
+            BinOp::Range => 4,
+            BinOp::Add | BinOp::Sub => 5,
+            BinOp::Mul | BinOp::Div | BinOp::Rem => 6,
+            BinOp::Pow => 7,
+        }
+    }
+
+    pub fn is_right_assoc(self) -> bool {
+        matches!(self, BinOp::Pow)
+    }
+}

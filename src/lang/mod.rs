@@ -1,0 +1,10 @@
+//! The rsh language: syntax tree, lexer, parser, command-line parser, values,
+//! evaluator and builtins.
+
+pub mod ast;
+pub mod builtins;
+pub mod cmdline;
+pub mod eval;
+pub mod lexer;
+pub mod parser;
+pub mod value;
