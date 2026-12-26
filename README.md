@@ -23,8 +23,9 @@ rsh                 # interactive reichsh
   pipelines with `O_CLOEXEC` pipes and process-group job control. Bash is only
   used when you explicitly run `bash` or a `.sh` script.
 - **ble.sh-class line editor** — built on [reedline](https://github.com/nushell/reedline):
-  syntax highlighting, inline history autosuggestions, a completion menu for
-  commands/builtins/keywords/aliases/functions/variables/git branches/paths,
+  syntax highlighting, inline history autosuggestions, an auto-popup completion
+  menu that appears as you type (commands, builtins, keywords, aliases,
+  functions, variables, git branches, paths),
   `Ctrl-R` incremental history search, parser-driven multiline editing,
   undo/redo, selection, clipboard, bracketed paste, auto-pairs and persistent
   file-backed history (Emacs keybindings by default).
@@ -254,11 +255,18 @@ continues with the next statement (use `&&`, `||` or `exit` for control flow).
 
 ## Interactive usage
 
-- **Tab** opens the completion menu; a second Tab moves to the next candidate;
-  **Enter** accepts the selection. Candidates cover builtins, keywords, aliases,
-  user functions, `PATH` executables (with their directory as description),
-  `$variables`, git subcommands/branches, and files/directories. Directories get
-  a trailing `/` and no space; hidden files require an explicit `.` prefix.
+- **Completion popup** — as you type a word, a menu of candidates appears
+  automatically below the prompt (commands at command position; paths, git
+  branches and variables where relevant). It refreshes as you keep typing,
+  closes at a word boundary (space, `|`, `;`, redirect, …), and never flashes a
+  message when there are no matches. **Up/Down** move the highlight; **Tab**
+  accepts the highlighted candidate (if no popup is showing, Tab opens it and a
+  second Tab accepts). **Enter** always runs the line (or continues multiline
+  input) rather than accepting a popup entry. Candidates cover builtins,
+  keywords, aliases, user functions, `PATH` executables (with their directory
+  as description), `$variables`, git subcommands/branches, and
+  files/directories. Directories get a trailing `/` and no space; hidden files
+  require an explicit `.` prefix.
 - **Inline history hint** — typing the start of a previous command shows the
   rest in grey; `Ctrl-F` / `Alt-F` accepts the hint (or a word).
 - **Ctrl-R** — incremental history search with a `(reverse-search: …)` prompt.
@@ -360,7 +368,7 @@ cargo clippy --all-targets -- -D warnings
   examples, native external execution, real OS pipelines (`yes | head`, 20k-line
   pipes), redirections, globs, background jobs, statuses and error handling.
 - `tests/interactive.rs` drives the binary on a pseudo-terminal: initial
-  prompt, rc aliases/settings, completion menu and insertion, history hints,
+  prompt, rc aliases/settings, auto-popup completion and Tab insertion, history hints,
   `Ctrl-R` search, multiline editing, `Ctrl-C`, `Ctrl-Z` → `jobs` → `bg` →
   `fg`, background `&`/`wait`, and the slow-git async prompt/repaint test. The
   PTY harness answers cursor-position queries like a real terminal.

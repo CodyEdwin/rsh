@@ -3,6 +3,23 @@
 All notable user-visible changes are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.1.0 — 2026-12-25
+
+- **Complete while typing:** a completion popup now appears automatically while
+  you type a word, like the original prompt_toolkit reichsh. Commands, builtins,
+  keywords, aliases, user functions, `PATH` executables, `$variables`, git
+  subcommands/branches and paths are offered as relevant. The popup refreshes
+  on each keystroke, dismisses at word boundaries (space, `|`, `;`, redirects,
+  quotes), and hides itself without a "NO RECORDS FOUND" flash (or suppressing
+  history hints) when there are no candidates.
+- Popup keys: **Up/Down** choose a candidate; **Tab** accepts the highlighted
+  candidate (or opens the popup when it is not already showing, with a second
+  Tab accepting); **Enter** always submits the line (or inserts a continuation
+  newline for incomplete input) instead of accepting a popup entry.
+- README updated for the auto-popup behaviour; unit tests cover the trigger
+  rules and PTY tests cover auto-popup display, Tab insertion and Enter/word
+  boundary handling.
+
 ## 1.0.1 — 2026-12-25
 
 - CLI accepts login-shell flags: `-l` / `--login` and combined short flags

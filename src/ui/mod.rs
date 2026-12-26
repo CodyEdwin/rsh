@@ -13,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    ColumnarMenu, Completer, DefaultHinter, EditCommand, Emacs, FileBackedHistory, KeyCode,
-    KeyModifiers, Keybindings, MenuBuilder, Reedline, ReedlineEvent, ReedlineMenu, Signal,
-    ValidationResult, Validator, default_emacs_keybindings,
+    ColumnarMenu, Completer, DefaultHinter, EditCommand, EditMode, Editor, Emacs,
+    FileBackedHistory, KeyCode, KeyModifiers, Keybindings, Menu, MenuBuilder, MenuEvent,
+    MenuSettings, Painter, PromptEditMode, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent,
+    Signal, Suggestion, ValidationResult, Validator, default_emacs_keybindings,
 };
 
 use crate::cli::report_runtime_error;
@@ -101,14 +102,98 @@ fn current_minute() -> i64 {
         .unwrap_or(0)
 }
 
+const MENU_NAME: &str = "completion_menu";
+
+/// Characters that stay inside the word a completion popup is showing for.
+/// Whitespace and shell metacharacters end the word and dismiss the popup.
+const MENU_WORD_CHARS: &str = "-_.$/~:@+";
+
+fn is_menu_word_char(c: char) -> bool {
+    c.is_alphanumeric() || MENU_WORD_CHARS.contains(c)
+}
+
+/// True when an edit batch is a plain insertion of word characters and should
+/// therefore refresh/open the completion popup. Whitespace, shell punctuation
+/// and edits that move or delete text do not open a popup.
+fn commands_should_open_menu(commands: &[EditCommand]) -> bool {
+    let mut inserted_word_char = false;
+    for command in commands {
+        match command {
+            EditCommand::InsertChar(c) => {
+                if !is_menu_word_char(*c) {
+                    return false;
+                }
+                inserted_word_char = true;
+            }
+            EditCommand::InsertString(s) => {
+                for c in s.chars() {
+                    if !is_menu_word_char(c) {
+                        return false;
+                    }
+                    inserted_word_char = true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    inserted_word_char
+}
+
+/// Emacs edit mode with prompt_toolkit-style "complete while typing":
+/// typing word characters opens (or refreshes) the completion popup, Enter
+/// always runs the line instead of accepting a popup entry, and Tab accepts
+/// the highlighted candidate (or opens the popup when it is not showing).
+struct AutoMenuMode {
+    inner: Emacs,
+}
+
+impl AutoMenuMode {
+    fn new(keybindings: Keybindings) -> Self {
+        Self {
+            inner: Emacs::new(keybindings),
+        }
+    }
+}
+
+impl EditMode for AutoMenuMode {
+    fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
+        match self.inner.parse_event(event) {
+            ReedlineEvent::Enter => {
+                // Close a visible completion popup first so Enter submits the
+                // line (or continues multiline input) rather than accepting a
+                // suggestion the user never asked to commit.
+                ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Enter])
+            }
+            ReedlineEvent::Edit(commands) => {
+                let open_menu = commands_should_open_menu(&commands);
+                if open_menu {
+                    ReedlineEvent::Multiple(vec![
+                        ReedlineEvent::Edit(commands),
+                        ReedlineEvent::Menu(MENU_NAME.to_string()),
+                    ])
+                } else {
+                    ReedlineEvent::Edit(commands)
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn edit_mode(&self) -> PromptEditMode {
+        self.inner.edit_mode()
+    }
+}
+
 fn add_keybindings(kb: &mut Keybindings) {
-    // Tab opens the completion menu or cycles to the next candidate.
+    // With the popup appearing while typing, Tab accepts the highlighted
+    // candidate. When no popup is showing (e.g. after a space or on an empty
+    // word), Tab opens it; a second Tab accepts the first candidate.
     kb.add_binding(
         KeyModifiers::NONE,
         KeyCode::Tab,
         ReedlineEvent::UntilFound(vec![
-            ReedlineEvent::Menu("completion_menu".to_string()),
-            ReedlineEvent::MenuNext,
+            ReedlineEvent::MenuAccept,
+            ReedlineEvent::Menu(MENU_NAME.to_string()),
         ]),
     );
     // Alt+Enter inserts a newline for explicit multi-line input.
@@ -117,6 +202,113 @@ fn add_keybindings(kb: &mut Keybindings) {
         KeyCode::Enter,
         ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
     );
+}
+
+/// ColumnarMenu with one addition for complete-while-typing: a menu that has
+/// just been refreshed to zero candidates reports itself inactive, so it is
+/// neither drawn as "NO RECORDS FOUND" nor allowed to hide the history hint.
+/// Once a later keystroke produces matches it becomes active and visible again.
+struct AutoMenu {
+    inner: ColumnarMenu,
+    /// True once `update_working_details` has run since the last activation.
+    /// Before that first refresh the menu must report active so reedline asks
+    /// the completer for values at all.
+    refreshed: bool,
+}
+
+impl AutoMenu {
+    fn new(inner: ColumnarMenu) -> Self {
+        Self {
+            inner,
+            refreshed: false,
+        }
+    }
+}
+
+impl Menu for AutoMenu {
+    fn settings(&self) -> &MenuSettings {
+        self.inner.settings()
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner.is_active() && (!self.refreshed || !self.inner.get_values().is_empty())
+    }
+
+    fn set_active(&mut self, active: bool) {
+        self.inner.set_active(active);
+    }
+
+    fn clear_input(&mut self) {
+        self.inner.clear_input();
+    }
+
+    fn menu_event(&mut self, event: MenuEvent) {
+        if matches!(event, MenuEvent::Activate(_)) {
+            self.refreshed = false;
+        }
+        self.inner.menu_event(event);
+    }
+
+    fn can_quick_complete(&self) -> bool {
+        self.inner.can_quick_complete()
+    }
+
+    fn can_partially_complete(
+        &mut self,
+        values_updated: bool,
+        editor: &mut Editor,
+        completer: &mut dyn Completer,
+    ) -> bool {
+        self.inner
+            .can_partially_complete(values_updated, editor, completer)
+    }
+
+    fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
+        self.inner.update_values(editor, completer);
+    }
+
+    fn reset_position(&mut self) {
+        self.inner.reset_position();
+    }
+
+    fn update_working_details(
+        &mut self,
+        editor: &mut Editor,
+        completer: &mut dyn Completer,
+        painter: &Painter,
+    ) {
+        self.inner
+            .update_working_details(editor, completer, painter);
+        self.refreshed = true;
+    }
+
+    fn replace_in_buffer(&self, editor: &mut Editor) {
+        self.inner.replace_in_buffer(editor);
+    }
+
+    fn menu_required_lines(&self, terminal_columns: u16) -> u16 {
+        self.inner.menu_required_lines(terminal_columns)
+    }
+
+    fn menu_string(&self, available_lines: u16, use_ansi_coloring: bool) -> String {
+        self.inner.menu_string(available_lines, use_ansi_coloring)
+    }
+
+    fn min_rows(&self) -> u16 {
+        self.inner.min_rows()
+    }
+
+    fn get_values(&self) -> &[Suggestion] {
+        self.inner.get_values()
+    }
+
+    fn results_are_provisional(&self) -> bool {
+        self.inner.results_are_provisional()
+    }
+
+    fn is_awaiting_first_answer(&self) -> bool {
+        self.inner.is_awaiting_first_answer()
+    }
 }
 
 /// Build the configured reedline editor plus its prompt updater and prompt
@@ -133,10 +325,12 @@ fn build_editor() -> EditorBundle {
     let completion_ctx = Arc::new(Mutex::new(CompletionContext::default()));
     let completer = RshCompleter::new(completion_ctx.clone());
     let menu = ColumnarMenu::default()
-        .with_name("completion_menu")
+        .with_name(MENU_NAME)
         .with_columns(3)
         .with_column_width(None)
-        .with_column_padding(2);
+        .with_column_padding(2)
+        // Close the popup when the typed word ends (space, pipe, redirect, …).
+        .with_word_chars(MENU_WORD_CHARS);
     let mut keybindings = default_emacs_keybindings();
     add_keybindings(&mut keybindings);
 
@@ -149,9 +343,9 @@ fn build_editor() -> EditorBundle {
                 .with_min_chars(1),
         ))
         .with_completer(Box::new(completer) as Box<dyn Completer + Send>)
-        .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
+        .with_menu(ReedlineMenu::EngineCompleter(Box::new(AutoMenu::new(menu))))
         .with_validator(Box::new(RshValidator))
-        .with_edit_mode(Box::new(Emacs::new(keybindings)))
+        .with_edit_mode(Box::new(AutoMenuMode::new(keybindings)))
         .with_history_exclusion_prefix(Some(" ".to_string()))
         .with_quick_completions(false)
         .with_partial_completions(false)
@@ -309,6 +503,42 @@ mod tests {
         secure_history_file(&path);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn auto_menu_trigger_rules() {
+        assert!(commands_should_open_menu(&[EditCommand::InsertChar('e')]));
+        assert!(commands_should_open_menu(&[EditCommand::InsertChar('é')]));
+        assert!(commands_should_open_menu(&[EditCommand::InsertChar('-')]));
+        assert!(commands_should_open_menu(&[EditCommand::InsertChar('/')]));
+        assert!(commands_should_open_menu(&[EditCommand::InsertChar('$')]));
+        assert!(commands_should_open_menu(&[EditCommand::InsertString(
+            "src/ma".into()
+        )]));
+        // Word boundaries, whitespace and non-insert edits never open it.
+        for commands in [
+            vec![EditCommand::InsertChar(' ')],
+            vec![EditCommand::InsertChar('|')],
+            vec![EditCommand::InsertChar(';')],
+            vec![EditCommand::InsertChar('>')],
+            vec![EditCommand::InsertChar('e'), EditCommand::InsertChar(' ')],
+            vec![EditCommand::InsertString("a b".into())],
+            vec![EditCommand::InsertNewline],
+            vec![EditCommand::Backspace],
+            vec![],
+        ] {
+            assert!(
+                !commands_should_open_menu(&commands),
+                "should not open menu for {commands:?}"
+            );
+        }
+        // Word chars used by the menu must match the trigger predicate.
+        for c in ['a', 'Z', '0', '-', '_', '.', '$', '/', '~', ':', '@', '+'] {
+            assert!(is_menu_word_char(c), "{c:?}");
+        }
+        for c in [' ', '\t', '|', '&', ';', '<', '>', '(', ')', '"', '\''] {
+            assert!(!is_menu_word_char(c), "{c:?}");
+        }
     }
 
     #[test]

@@ -281,7 +281,7 @@ fn background_ampersand_and_wait_in_interactive_shell() {
 }
 
 #[test]
-fn completion_menu_and_tab_insertion() {
+fn completion_popup_appears_while_typing_and_tab_inserts() {
     let mut sh = PtyShell::spawn(None, None, &[]);
     assert!(
         sh.wait_initial_prompt(Duration::from_secs(5)),
@@ -289,39 +289,88 @@ fn completion_menu_and_tab_insertion() {
         sh.text()
     );
 
-    // Tab on a prefix with several candidates opens the completion menu.
+    // Typing a prefix opens the completion popup without pressing Tab.
     let mark = sh.mark();
     sh.send("e");
-    sh.tab();
     assert!(
         sh.wait_for_after(mark, "echo", Duration::from_secs(3)),
-        "completion menu did not show echo: {:?}",
+        "completion popup did not show echo while typing: {:?}",
         sh.since(mark)
     );
     assert!(
         sh.wait_for_after(mark, "export", Duration::from_secs(3)),
-        "completion menu did not show export: {:?}",
+        "completion popup did not show export while typing: {:?}",
         sh.since(mark)
     );
     sh.ctrl_c();
     std::thread::sleep(Duration::from_millis(150));
 
-    // Narrow to one candidate, accept it with Enter, then finish the command.
+    // Narrow the popup to one candidate, accept it with Tab, then finish the
+    // command. Tab inserts the highlighted candidate into the buffer; it does
+    // not run the command, and Enter is not needed to accept the popup.
     let mark = sh.mark();
     sh.send("ec");
-    sh.tab();
     assert!(
         sh.wait_for_after(mark, "echo", Duration::from_secs(3)),
-        "{:?}",
+        "completion popup did not appear for 'ec': {:?}",
         sh.since(mark)
     );
-    sh.enter(); // accept the selected suggestion
-    std::thread::sleep(Duration::from_millis(150));
+    sh.tab(); // accept the highlighted suggestion "echo"
+    std::thread::sleep(Duration::from_millis(200));
     sh.send("completed-arg");
     sh.enter();
     assert!(
-        sh.wait_for_after(mark, "completed-arg", Duration::from_secs(3)),
+        sh.wait_for_after(mark, "\ncompleted-arg", Duration::from_secs(3)),
         "completion did not produce an executable command: {:?}",
+        sh.since(mark)
+    );
+    assert!(
+        !sh.since(mark).contains("command not found"),
+        "line was not completed correctly: {:?}",
+        sh.since(mark)
+    );
+    let _ = sh.finish();
+}
+
+#[test]
+fn auto_completion_popup_does_not_swallow_enter() {
+    let mut sh = PtyShell::spawn(None, None, &[]);
+    assert!(
+        sh.wait_initial_prompt(Duration::from_secs(5)),
+        "{:?}",
+        sh.text()
+    );
+
+    // With the popup open on a partial command, Enter must run the line as
+    // typed instead of accepting a suggestion the user never committed.
+    let mark = sh.mark();
+    sh.send("e");
+    assert!(
+        sh.wait_for_after(mark, "echo", Duration::from_secs(3)),
+        "completion popup did not appear: {:?}",
+        sh.since(mark)
+    );
+    sh.enter();
+    assert!(
+        sh.wait_for_after(mark, "command not found: e", Duration::from_secs(3)),
+        "Enter with the popup open did not submit the typed line: {:?}",
+        sh.since(mark)
+    );
+
+    // Typing a whole command with the popup active mid-line still runs it in
+    // one Enter, and no empty "NO RECORDS FOUND" message flashes.
+    std::thread::sleep(Duration::from_millis(150));
+    let mark = sh.mark();
+    sh.send("echo enter-runs-line");
+    sh.enter();
+    assert!(
+        sh.wait_for_after(mark, "\nenter-runs-line", Duration::from_secs(3)),
+        "command did not execute in one Enter: {:?}",
+        sh.since(mark)
+    );
+    assert!(
+        !sh.since(mark).contains("NO RECORDS FOUND"),
+        "empty popup should never flash a message: {:?}",
         sh.since(mark)
     );
     let _ = sh.finish();

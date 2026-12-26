@@ -1,6 +1,6 @@
 # Maintainer: Cody Edwin <reicharch@localhost>
 pkgname=rsh
-pkgver=1.0.1
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Fast structured shell with ble.sh-class line editing and a powerlevel10k-style prompt"
 arch=('x86_64' 'aarch64')
