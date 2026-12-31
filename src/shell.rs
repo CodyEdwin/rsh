@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::exec::jobs::JobTable;
+use crate::lang::ast::Program;
 use crate::lang::builtins;
 use crate::lang::value::{Env, EnvRef, RshError, Value};
 use crate::prompt::PromptConfig;
@@ -15,6 +17,12 @@ use crate::prompt::PromptConfig;
 pub enum LoopAction {
     Break,
     Continue,
+}
+
+/// A bash-style shell function defined with `name() { ...; }`.
+#[derive(Clone, Debug)]
+pub struct ShellFunction {
+    pub body: Rc<Program>,
 }
 
 pub struct Shell {
@@ -50,10 +58,18 @@ pub struct Shell {
     pub loop_action: Option<LoopAction>,
     /// PID of the most recent background job, expanded by `$!`.
     pub last_bg_pid: Option<i32>,
+    /// PID of the top-level shell, expanded by `$$` (stays the parent PID in
+    /// forked subshells, matching bash).
+    pub shell_pid: u32,
     /// Command registered with `trap '...' EXIT` (run at noninteractive exit).
     pub exit_trap: Option<String>,
+    /// True for a login interactive shell (`-l`/`--login` or leading `-` in
+    /// argv[0]); enables the login-only profile/logout startup files.
+    pub login: bool,
     /// True once interactive rc files have been sourced.
     pub rc_loaded: bool,
+    /// True once login logout files have run.
+    pub logout_loaded: bool,
     pub start_time: Instant,
     /// Background and stopped jobs.
     pub jobs: JobTable,
@@ -62,6 +78,25 @@ pub struct Shell {
     /// When set, builtin output is captured here instead of printed (used to
     /// implement `echo hi > file` for builtins).
     pub output_capture: Option<String>,
+    /// `/dev/fd/N` descriptors exposed by process substitution for the
+    /// currently executing pipeline; closed after the command finishes.
+    pub proc_substs: Vec<std::os::fd::OwnedFd>,
+    /// PIDs of process-substitution children, reaped opportunistically.
+    pub proc_subst_pids: Vec<i32>,
+    /// Bash-style shell functions (`name() { ...; }`), inherited by subshells.
+    pub functions: BTreeMap<String, ShellFunction>,
+    /// Active shell-function call depth (`return`/`local` validation).
+    pub function_depth: usize,
+    /// Stack of function call-frame environments for `local`.
+    pub local_frames: Vec<EnvRef>,
+    /// Set by the `return` command builtin; consumed by `exec_program`.
+    pub return_requested: Option<i32>,
+    /// Saved process-environment values for locals that were exported inside a
+    /// function call, restored when the call returns.
+    pub local_env_backups: Vec<Vec<(String, Option<std::ffi::OsString>)>>,
+    /// Flow control that escaped a direct compound/brace command-line stage
+    /// (e.g. `if ...; then return 3; fi && echo`), consumed by exec_program.
+    pub deferred_flow: Option<crate::lang::eval::Flow>,
 }
 
 impl Shell {
@@ -85,11 +120,22 @@ impl Shell {
             loop_action: None,
             last_bg_pid: None,
             exit_trap: None,
+            shell_pid: std::process::id(),
+            login: false,
             rc_loaded: false,
+            logout_loaded: false,
             start_time: Instant::now(),
             jobs: JobTable::new(),
             shell_pgid: 0,
             output_capture: None,
+            proc_substs: Vec::new(),
+            proc_subst_pids: Vec::new(),
+            functions: BTreeMap::new(),
+            function_depth: 0,
+            local_frames: Vec::new(),
+            return_requested: None,
+            local_env_backups: Vec::new(),
+            deferred_flow: None,
         };
         builtins::install_native_functions(&mut shell);
         shell
@@ -169,6 +215,38 @@ impl Shell {
         self.exit_requested = saved_exit;
         self.last_status = saved_status;
         status
+    }
+
+    /// Close process-substitution descriptors after a command/pipeline and
+    /// reap any children that have already exited.
+    pub fn cleanup_process_substitutions(&mut self) {
+        self.proc_substs.clear();
+        self.reap_process_substitutions();
+    }
+
+    /// Non-blocking reap of process-substitution children; still-running
+    /// children stay tracked for a later cleanup.
+    pub fn reap_process_substitutions(&mut self) {
+        if self.proc_subst_pids.is_empty() {
+            return;
+        }
+        let pids = std::mem::take(&mut self.proc_subst_pids);
+        for pid in pids {
+            loop {
+                match nix::sys::wait::waitpid(
+                    nix::unistd::Pid::from_raw(pid),
+                    Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+                ) {
+                    Ok(nix::sys::wait::WaitStatus::StillAlive) => {
+                        self.proc_subst_pids.push(pid);
+                        break;
+                    }
+                    Ok(_) => break,
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
     }
 
     /// Assign through the lexical chain.

@@ -79,7 +79,26 @@ impl PtyShell {
     /// Start the interactive shell in `repo_cwd` (or an empty temp dir when
     /// `repo_cwd` is None) with an isolated HOME and optional rc contents.
     pub fn spawn(repo_cwd: Option<&Path>, rc: Option<&str>, extra_env: &[(&str, &str)]) -> Self {
+        Self::spawn_custom(repo_cwd, rc, extra_env, &[], &[])
+    }
+
+    /// Like `spawn`, but also writes `extra_files` into HOME, sets `rc` if
+    /// given, and passes command-line `args` to the shell (e.g. `-l`).
+    pub fn spawn_custom(
+        repo_cwd: Option<&Path>,
+        rc: Option<&str>,
+        extra_env: &[(&str, &str)],
+        args: &[&str],
+        extra_files: &[(&str, &str)],
+    ) -> Self {
         let home = tempfile::tempdir().expect("temp home");
+        for (name, contents) in extra_files {
+            let path = home.path().join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, contents).expect("write extra rc file");
+        }
         if let Some(rc) = rc {
             std::fs::write(home.path().join(".rshrc"), rc).expect("write rc");
         }
@@ -112,7 +131,8 @@ impl PtyShell {
         let master_fd: RawFd = master.as_raw_fd();
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsh"));
-        cmd.current_dir(&cwd)
+        cmd.args(args)
+            .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -15,9 +15,11 @@ execution backend for ordinary commands.
 - **Rust, edition 2024.** Keep the crate building on stable Rust; `Cargo.lock`
   is committed for the binary.
 - **Before release:** `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings`, `cargo test` and
-  `./scripts/bench.sh` (needs `git` and `/usr/bin/git` for some tests) must
-  pass. Run `cargo test --release` when touching timing-sensitive code.
+  `cargo clippy --all-targets -- -D warnings`, `cargo test`,
+  `cargo test --release`, `tests/compat/run.sh`,
+  `tests/compat/diffcheck.sh`, `tests/compat/fuzzcheck.sh`, the install smoke
+  test and `./scripts/bench.sh` (needs `git` and `/usr/bin/git` for some
+  tests) must pass. CI runs the same gates on push/PR.
 - **No silent behaviour changes.** Update `CHANGELOG.md` for anything a user
   can notice and `README.md` for syntax, flags, prompt settings or builtins.
 - **No Python and no bash in the command path.** Tests and tooling scripts are
@@ -52,24 +54,34 @@ execution backend for ordinary commands.
 
 - `src/main.rs` — thin entry point.
 - `src/cli.rs` — argument parsing and `-c` / script / stdin / interactive modes,
-  login-shell flags (`-l`, `-lc`, argv[0] `-rsh`).
+  login-shell flags (`-l`, `-lc`, argv[0] `-rsh`), and `-n`/`--noexec` syntax
+  checking (status 2 on syntax errors, no execution).
 - `src/login.rs` — one-time import of exported environment from bash login +
   interactive profiles for login/interactive shells (detached helper, timeout,
   marker to skip nested shells; silently keeps inherited env on failure).
-- `src/rc.rs` — interactive rc loading (`/etc/rsh/rshrc`, `~/.rshrc`, legacy
-  names, `~/.config/rsh/rc.d/*.rsh`).
-- `src/shell.rs` — `Shell` state: environment, aliases, status, jobs, prompt
-  config, output capture.
+- `src/rc.rs` — rsh-native startup/logout loading: `/etc/rsh/rsh_profile`
+  (login), `rsh_env`, `rsh_aliases`, `rsh_functions`, `rshrc`; `~/.rsh_profile`
+  (login), `~/.rsh_env`, `~/.rsh_aliases`, `~/.rsh_functions`, `~/.rshrc`,
+  legacy names, `~/.config/rsh/rc.d/*.rsh`; login-only `rsh_logout`.
+- `src/shell.rs` — `Shell` state: environment, aliases, shell functions,
+  function/local frames, status, jobs, prompt config, output capture,
+  process-substitution descriptors, return/deferred flow.
 - `src/lang/` — `ast`, `lexer`, `parser` (completeness shared with the editor),
   `posix` (heredoc extraction and bash compound-command parsing into native
   AST nodes, statement splitting), `arith` (`$((...))` integer arithmetic),
-  `test` (`test`/`[`/`[[` evaluator), `cmdline` (shell words, redirections,
-  pipelines, `&&`/`||`/`&`), `value` (values, functions, lexical
-  environments), `eval`, `builtins`.
+  `test` (`test`/`[`/`[[` evaluator incl. `=~`), `regex` (POSIX ERE FFI via
+  `regcomp`/`regexec`), `cmdline` (shell words, redirections, pipelines,
+  `&&`/`||`/`&`, subshell/brace/compound stage parsing), `value` (values,
+  functions, lexical environments with function-frame dynamic assignment),
+  `eval`, `builtins`.
 - `src/exec/` — `mod` (planning, external spawn, pure external and value
-  pipelines, redirections, OwnedFd-based fd duplication), `expand` (quotes,
-  variables, `$(...)`/backticks/arithmetic, heredoc bodies, tilde, `{expr}`,
-  globs, blocks, `$'...'`), `capture` (fd-level stdout capture for command
+  pipelines, subshell/brace/compound/function stages, redirections,
+  OwnedFd-based fd duplication), `expand` (quotes, variables,
+  `$(...)`/backticks/arithmetic, heredoc bodies, tilde, `{expr}`, globs,
+  blocks, `$'...'`, process substitution), `subshell` (fork/child fd setup,
+  signal reset, `ChildTask` for programs/functions), `functions` (shell
+  function call frames, positional restore, dynamic locals, return status,
+  env export backup/restore), `capture` (fd-level stdout capture for command
   substitution), `jobs` (job table, waits, `wait_foreground_detailed` for
   pipefail, `tcsetpgrp`/termios, `jobs`/`fg`/`bg`/`wait`/`disown`).
 - `src/prompt/` — `config` (`prompt` settings), `info` (git porcelain v2,
@@ -87,8 +99,12 @@ execution backend for ordinary commands.
   not abort a script. Language/evaluator errors abort the current source.
 - The final value of every command pipeline is printed when non-nil; top-level
   expressions echo in the REPL and `-c` (not in scripts).
-- `true`/`false` in command position are commands. Bare identifiers at top
-  level are commands; use `print(x)` or `(x)` for values.
+- `true`/`false` in command position are commands; `(true)`/`(false)` are
+  now subshells (bash status semantics), so use `print(true)` to display the
+  value. Bare identifiers at top level are commands; use `print(x)` or `(x)`
+  for values. A single-word `(name)` runs shell function `name` in a subshell
+  when one is defined, otherwise evaluates the variable. `(1 + 2)`,
+  `(false || true)` and `(ls("/"))` remain rsh expressions.
 - `sort`/`env` with arguments mean the external tools; with no arguments (or a
   `sort` block) they are the structured builtins. `^name` always forces an
   external binary. Aliases expand only in interactive shells.
@@ -99,25 +115,45 @@ execution backend for ordinary commands.
   are commands, not list literals. Keep this classification in sync with the
   highlighter/completer expectations.
 - Bash compatibility lives in native code, never a bash backend:
-  `posix::split_statements` groups heredocs and bash keyword blocks (while
-  still honoring rsh line continuations); `posix::parse_compound` produces
-  `Stmt::PosixIf` / `PosixFor` / `PosixWhile`. Bare `NAME=value` without
-  spaces is `Stmt::ShellAssign` (shell word expansion), while `NAME = expr`
-  remains an rsh expression assignment. Conditions of POSIX compounds run with
-  `errexit` temporarily disabled; `last_status` follows bash semantics for
-  loops/branches. Command substitution executes in-process under
-  `exec::capture::capture_stdout` and isolates `exit_requested`.
-- Errors must teach: unsupported bash constructs (`case`, `function`,
-  bash-only builtins, unsupported `${...}` forms) return a message/hint
-  pointing at the rsh equivalent or `bash -c '...'`; never silently pass
-  unexpanded `$(...)`/`${...}` text through to commands.
+  `posix::split_statements` groups heredocs, `[[ ... ]]` tests and bash
+  keyword blocks (while still honoring rsh line continuations);
+  `posix::parse_compound` produces `Stmt::PosixIf` / `PosixFor` /
+  `PosixWhile` / `Case`. Standalone `Brace`/`Compound`/`Function` command-line
+  stages run in the current shell; piped or backgrounded stages fork through
+  `exec::subshell`. Subshells and process substitution use real `fork` with
+  `_exit`; child setup closes inherited fds, resets signals and drops
+  process-substitution bookkeeping. Command substitution executes in-process
+  under `exec::capture::capture_stdout` and isolates `exit_requested`.
+- Shell functions (`shell.functions`) have separate call frames: positional
+  parameters are saved/restored, `local` defines in the innermost function
+  frame (`shell.local_frames`), normal shell assignments use
+  `Env::assign_shell` (update nearest local/global, else create global), and
+  exported locals/prefix assignments back up and restore process env on
+  return. `return` uses `Flow::Return` or `shell.return_requested`;
+  flow escaping direct compound/brace stages uses `shell.deferred_flow`,
+  consumed by `exec_program`.
+- Bare `NAME=value` without spaces is `Stmt::ShellAssign` (shell word
+  expansion), while `NAME = expr` remains an rsh expression assignment.
+  Conditions of POSIX compounds run with `errexit` temporarily disabled;
+  `last_status` follows bash semantics for loops/branches.
+- `[[ ... ]]` parsing is opaque to splitters/case/paren/brace matchers
+  (`cmdline::skip_double_bracket`) so regex parentheses, `|`, `&&` and quoted
+  `]]` do not confuse shell parsing. Quoted regex RHS is escaped to a literal
+  ERE; unquoted `\+`/`\.` escapes are preserved for regex; captures are
+  stored as a list in `BASH_REMATCH` and indexed via `${BASH_REMATCH[N]}`.
+- Errors must teach: unsupported bash constructs (arrays, `case` fallthrough,
+  bash-only builtins such as `declare`/`shopt`, unsupported `${...}` forms)
+  return a message/hint pointing at the rsh equivalent or `bash -c '...'`;
+  never silently pass unexpanded `$(...)`/`${...}` text through to commands.
 
 ## Release
 
-1. Update `CHANGELOG.md` and bump the version in `Cargo.toml`, `VERSION` and
-   `PKGBUILD` (`pkgver`).
+1. Update `CHANGELOG.md`, `release/RELEASE_NOTES.md` and bump the version in
+   `Cargo.toml`, `Cargo.lock`, `VERSION` and `PKGBUILD` (`pkgver`).
 2. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-   `cargo test`, `./scripts/bench.sh` and the install smoke test
+   `cargo test`, `cargo test --release`, `tests/compat/run.sh`,
+   `tests/compat/diffcheck.sh`, `tests/compat/fuzzcheck.sh`,
+   `./scripts/bench.sh` and the install smoke test
    (`PREFIX=$(mktemp -d) ./install.sh`).
 3. Commit, tag `vX.Y.Z`, and push only when credentials are available (never
    invent a publish target). Build and checksum the release binary, and sync

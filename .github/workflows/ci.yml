@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test (debug)
+        run: cargo test
+      - name: Test (release)
+        run: cargo test --release
+      - name: Compatibility matrices
+        run: |
+          cargo build
+          tests/compat/run.sh
+      - name: Differential and malformed-input harness
+        run: bash tests/compat/diffcheck.sh
+      - name: Malformed-input fuzz harness
+        run: bash tests/compat/fuzzcheck.sh
+      - name: Install smoke test
+        run: |
+          d=$(mktemp -d)
+          PREFIX=/usr DESTDIR="$d" ./install.sh
+          "$d/usr/bin/rsh" --version
+          "$d/usr/bin/rsh" -c 'echo "$((2 + 3))" | tr 0-9 A-J'

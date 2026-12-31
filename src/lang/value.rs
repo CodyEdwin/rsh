@@ -74,6 +74,9 @@ impl From<crate::lang::parser::ParseError> for RshError {
 pub struct Env {
     vars: HashMap<String, Value>,
     parent: Option<EnvRef>,
+    /// True for a bash-style shell-function call frame; used to choose
+    /// dynamic assignment (global fallback) and `local` scoping.
+    is_function_frame: bool,
 }
 
 pub type EnvRef = Rc<RefCell<Env>>;
@@ -87,7 +90,58 @@ impl Env {
         Rc::new(RefCell::new(Env {
             vars: HashMap::new(),
             parent: Some(parent.clone()),
+            is_function_frame: false,
         }))
+    }
+
+    pub fn function_child(parent: &EnvRef) -> EnvRef {
+        Rc::new(RefCell::new(Env {
+            vars: HashMap::new(),
+            parent: Some(parent.clone()),
+            is_function_frame: true,
+        }))
+    }
+
+    /// True when this environment or any enclosing frame is a shell-function
+    /// call frame.
+    pub fn in_function_scope(&self) -> bool {
+        if self.is_function_frame {
+            return true;
+        }
+        match &self.parent {
+            Some(p) => p.borrow().in_function_scope(),
+            None => false,
+        }
+    }
+
+    /// Shell-style assignment: update the nearest existing binding (local or
+    /// caller-local), otherwise create a global binding at the root.
+    pub fn assign_shell(&mut self, name: &str, value: Value) {
+        if self.vars.contains_key(name) {
+            self.vars.insert(name.to_string(), value);
+            return;
+        }
+        if let Some(p) = &self.parent {
+            if p.borrow().get(name).is_some() {
+                p.borrow_mut().assign_shell(name, value);
+                return;
+            }
+            p.borrow_mut().assign_shell(name, value);
+        } else {
+            self.vars.insert(name.to_string(), value);
+        }
+    }
+
+    /// Remove the nearest visible binding (including globals from a function
+    /// frame), returning whether anything was removed.
+    pub fn unset_visible(&mut self, name: &str) -> bool {
+        if self.vars.remove(name).is_some() {
+            return true;
+        }
+        match &self.parent {
+            Some(p) => p.borrow_mut().unset_visible(name),
+            None => false,
+        }
     }
 
     /// Look up a name in this environment and its parents.

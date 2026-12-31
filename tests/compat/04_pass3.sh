@@ -110,6 +110,6 @@ if [ "$out" = "" ] && [ "$rc" = 1 ]; then pass=$((pass+1)); else fail=$((fail+1)
 out=$(printf 'echo from-stdin\n' | "$R" 2>"$WORK/.err"); rc=$?
 if [ "$out" = "from-stdin" ] && [ "$rc" = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'FAIL %-38s rc=%s out=[%s] err=[%s]\n' stdin-mode "$rc" "$out" "$(cat "$WORK/.err")"; fi
 check raw-string-dq 'printf "%s" "back\slash"' 'back\slash' 0
-check regex-warn '[[ abc =~ ^a ]]; echo $?' '2' 0 'unexpected argument'
+check regex-bash '[[ abc =~ ^a(b) ]]; echo "$? ${BASH_REMATCH[1]}"' '0 b' 0
 echo "PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]

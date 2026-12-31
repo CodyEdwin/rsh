@@ -18,6 +18,20 @@ tests/compat/run.sh target/release/rsh
 RSH=/usr/local/bin/rsh tests/compat/run.sh
 ```
 
-Each script prints `PASS=N FAIL=N` and exits non-zero on failure. The Rust
-suites (`cargo test`) remain the primary regression tests; these matrices are
-the broad audit corpus that complements them.
+Each script prints `PASS=N FAIL=N` and exits non-zero on failure. There are 14
+matrices (952 cases in 1.5.0): 01–09 are the cumulative audit corpora; 10–14
+cover subshells, process substitution, brace groups/compound pipelines/chains,
+shell functions (`local`/`return`), and `[[ =~ ]]` regex with `BASH_REMATCH`.
+
+Additional harnesses in this directory:
+
+```sh
+bash tests/compat/diffcheck.sh   # rsh vs bash supported-subset corpus + malformed inputs
+bash tests/compat/fuzzcheck.sh   # malformed constructs and prefix truncations (timeout-guarded)
+```
+
+CI (`.github/workflows/ci.yml`) runs `run.sh`, `diffcheck.sh` and
+`fuzzcheck.sh` on every push and pull request.
+
+The Rust suites (`cargo test`) remain the primary regression tests; these
+matrices are the broad audit corpus that complements them.

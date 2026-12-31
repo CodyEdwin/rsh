@@ -112,7 +112,7 @@ check test-not '[[ ! -f /nope ]] && echo n; [ -z "" ] && echo z; [ -n "x" ] && e
 check test-empty '[ ]; echo $?' '1' 0
 check test-string-nonempty '[ x ]; echo $?; [ "" ]; echo $?' $'0\n1' 0
 check test-lex '[[ a < b ]]; echo $?; [[ b < a ]]; echo $?' $'0\n1' 0
-check test-regex '[[ abc =~ ^a ]]; echo $?' '2' 0 'unexpected argument'
+check test-regex '[[ abc =~ ^a ]]; echo $?' '0' 0
 # --- compound commands ---
 check if-basic 'if [ -f /etc/hosts ]; then echo yes; else echo no; fi' 'yes' 0
 check if-elif 'x=3; if [ "$x" -gt 3 ]; then echo big; elif [ "$x" -eq 3 ]; then echo three; else echo small; fi' 'three' 0
@@ -142,7 +142,7 @@ check heredoc-if $'if cat <<EOF | grep -q hi\nhi\nEOF\nthen echo found; fi' 'fou
 check if-unterminated 'if true; then echo hi' '' 1 'unterminated'
 check case-basic 'case x in a) echo a;; x) echo x;; *) echo other;; esac' 'x' 0
 check select-hint 'select x in a; do echo a; done' '' 1 'not supported'
-check function-hint 'function f { echo hi; }' '' 1 'not supported'
+check function-keyword 'function f { echo hi; }; f' 'hi' 0
 check stray-fi 'fi' '' 1 'unexpected'
 # --- expansions ---
 check param-default 'echo ${UNSET:-fallback} ${UNSET:-$HOME}' "fallback $HOME" 0

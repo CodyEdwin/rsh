@@ -26,7 +26,7 @@ pub struct CompletionContext {
 pub fn update_context(ctx: &Arc<Mutex<CompletionContext>>, shell: &Shell) {
     let mut aliases = shell.aliases.clone();
     aliases.remove("");
-    let mut functions = Vec::new();
+    let mut functions: Vec<String> = shell.functions.keys().cloned().collect();
     let mut variables = Vec::new();
     {
         let env = shell.env.borrow();
@@ -55,7 +55,8 @@ pub fn update_context(ctx: &Arc<Mutex<CompletionContext>>, shell: &Shell) {
 }
 
 const KEYWORDS: &[&str] = &[
-    "let", "fn", "if", "else", "for", "while", "return", "break", "continue",
+    "let", "fn", "if", "else", "for", "while", "return", "break", "continue", "case", "esac",
+    "elif", "until", "then", "fi", "do", "done", "in",
 ];
 
 const GIT_SUBCOMMANDS: &[&str] = &[

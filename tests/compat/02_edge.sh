@@ -74,8 +74,8 @@ if [ "$out" = "a j 10" ] && [ "$rc" = 0 ]; then pass=$((pass+1)); else fail=$((f
 printf 'printf "x\\\\ny\\\\n"\n' > "$WORK/script.sh"
 check bash-script 'bash script.sh' $'x\ny' 0
 check stdin-args 'echo ok' 'ok' 0
-check process-subst 'diff <(echo a) <(echo b); echo $?' '' 1 'process substitution'
+check process-subst 'diff <(echo a) <(echo b); echo $?' $'1c1\n< a\n---\n> b\n1' 0
 check arith-for 'for ((i=0; i<2; i++)); do echo $i; done' '' 1
-check func-bash 'f() { echo hi; }; f' '' 1
+check func-bash 'f() { echo hi; }; f' 'hi' 0
 echo "PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]

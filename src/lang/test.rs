@@ -11,9 +11,29 @@ pub fn eval(args: &[String]) -> Result<bool, String> {
     eval_with(args, false)
 }
 
-/// `[[ ... ]]` variant: enables glob pattern matching for `==` / `!=`.
+/// `[[ ... ]]` variant: enables glob pattern matching for `==` / `!=` and
+/// POSIX ERE matching for `=~`.
 pub fn eval_bash(args: &[String]) -> Result<bool, String> {
-    eval_with(args, true)
+    eval_bash_capture(args).map(|(value, _)| value)
+}
+
+/// Like `eval_bash`, also returning the `BASH_REMATCH` values from the last
+/// `=~` evaluated (an empty vector means the regex did not match).
+pub fn eval_bash_capture(args: &[String]) -> Result<(bool, Option<Vec<String>>), String> {
+    let mut parser = TestParser {
+        args,
+        pos: 0,
+        pattern: true,
+        regex_captures: None,
+    };
+    if args.is_empty() {
+        return Ok((false, None));
+    }
+    let value = parser.parse_or()?;
+    if parser.pos < args.len() {
+        return Err(format!("unexpected argument '{}'", args[parser.pos]));
+    }
+    Ok((value, parser.regex_captures))
 }
 
 fn eval_with(args: &[String], pattern: bool) -> Result<bool, String> {
@@ -21,6 +41,7 @@ fn eval_with(args: &[String], pattern: bool) -> Result<bool, String> {
         args,
         pos: 0,
         pattern,
+        regex_captures: None,
     };
     if args.is_empty() {
         return Ok(false);
@@ -36,6 +57,7 @@ struct TestParser<'a> {
     args: &'a [String],
     pos: usize,
     pattern: bool,
+    regex_captures: Option<Vec<String>>,
 }
 
 impl TestParser<'_> {
@@ -110,7 +132,7 @@ impl TestParser<'_> {
                     .next()
                     .ok_or_else(|| format!("'{op}' needs a right operand"))?
                     .to_string();
-                return eval_binary(&left, &op, &right, self.pattern);
+                return eval_binary(&left, &op, &right, self.pattern, &mut self.regex_captures);
             }
         }
         // A single non-empty word is true.
@@ -155,6 +177,7 @@ fn is_binary(op: &str) -> bool {
             | "-ge"
             | "-nt"
             | "-ot"
+            | "=~"
     )
 }
 
@@ -212,8 +235,44 @@ fn accessible(path: &Path, mode: i32) -> bool {
     unsafe { libc::access(c.as_ptr(), mode) == 0 }
 }
 
-fn eval_binary(left: &str, op: &str, right: &str, pattern: bool) -> Result<bool, String> {
+fn eval_binary(
+    left: &str,
+    op: &str,
+    right: &str,
+    pattern: bool,
+    regex_captures: &mut Option<Vec<String>>,
+) -> Result<bool, String> {
     match op {
+        "=~" => {
+            if !pattern {
+                return Err("unknown operator '=~'".into());
+            }
+            match crate::lang::regex::find(right, left) {
+                Ok(Some(groups)) => {
+                    let mut values = Vec::with_capacity(groups.len());
+                    for group in groups {
+                        match group {
+                            Some((start, end)) => {
+                                let text = left
+                                    .as_bytes()
+                                    .get(start..end)
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default();
+                                values.push(text);
+                            }
+                            None => values.push(String::new()),
+                        }
+                    }
+                    *regex_captures = Some(values);
+                    Ok(true)
+                }
+                Ok(None) => {
+                    *regex_captures = Some(Vec::new());
+                    Ok(false)
+                }
+                Err(e) => Err(format!("regex: {e}")),
+            }
+        }
         "=" | "==" => {
             if pattern && right.contains(['*', '?', '[']) {
                 Ok(glob::Pattern::new(right)

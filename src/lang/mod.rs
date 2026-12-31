@@ -9,5 +9,6 @@ pub mod eval;
 pub mod lexer;
 pub mod parser;
 pub mod posix;
+pub mod regex;
 pub mod test;
 pub mod value;

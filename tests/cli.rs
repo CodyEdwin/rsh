@@ -35,6 +35,95 @@ fn code(o: &Output) -> i32 {
 }
 
 #[test]
+fn noexec_syntax_checks_c_script_and_stdin_without_running() {
+    let dir = tempfile::tempdir().unwrap();
+    // Valid -c: no output, status 0, side effects not executed.
+    let o = run(
+        dir.path(),
+        &["-n", "-c", "echo SHOULD-NOT-RUN; touch touched"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert!(!dir.path().join("touched").exists());
+    // Combined short flag -nc.
+    let o = run(dir.path(), &["-nc", "if true; then echo ok; fi"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    // Invalid -c reports a diagnostic and status 2.
+    let o = run(dir.path(), &["-n", "-c", "if true; then echo"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("fi"), "{}", stderr(&o));
+    let o = run(dir.path(), &["-n", "-c", "echo hi |"]);
+    assert_eq!(code(&o), 2);
+    let o = run(dir.path(), &["-n", "-c", "[[ abc =~ ( ]]"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("regex:"), "{}", stderr(&o));
+    // Script file: valid and invalid, with path in the diagnostic.
+    let good = dir.path().join("good.rsh");
+    std::fs::write(&good, "f() { local x=1; echo \"$x\"; }\nf\n").unwrap();
+    let o = run(dir.path(), &["-n", good.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    let bad = dir.path().join("bad.rsh");
+    std::fs::write(&bad, "for x in a; do\n").unwrap();
+    let o = run(dir.path(), &["-n", bad.to_str().unwrap()]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("bad.rsh"), "{}", stderr(&o));
+    let o = run(
+        dir.path(),
+        &["-n", dir.path().join("missing.rsh").to_str().unwrap()],
+    );
+    assert_eq!(code(&o), 127);
+    // Stdin validation.
+    use std::io::Write;
+    let mut child = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["-n"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"[[ abc =~ ^a ]] && echo ok\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    let mut child = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["-n"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"if true; then\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("fi"), "{}", stderr(&out));
+    // New syntax is accepted by -n.
+    for ok in [
+        "(echo hi) | tr a-z A-Z",
+        "{ echo a; } | cat",
+        "for i in 1 2; do echo $i; done | wc -l",
+        "cat <(echo hi)",
+        "[[ abc =~ ^(a)(b) ]]",
+    ] {
+        let o = run(dir.path(), &["-n", "-c", ok]);
+        assert!(o.status.success(), "-n rejected {ok:?}: {}", stderr(&o));
+    }
+}
+
+#[test]
 fn version_help_and_bad_options() {
     let dir = tempfile::tempdir().unwrap();
     let v = run(dir.path(), &["--version"]);
@@ -45,6 +134,7 @@ fn version_help_and_bad_options() {
     assert!(h.status.success());
     assert!(stdout(&h).contains("USAGE"));
     assert!(stdout(&h).contains("--command"));
+    assert!(stdout(&h).contains("--noexec"));
     let bad = run(dir.path(), &["--bogus"]);
     assert_eq!(code(&bad), 2);
     assert!(stderr(&bad).contains("unknown option"));
@@ -566,7 +656,10 @@ fn login_shell_imports_profile_environment_without_breaking_failures() {
             path.starts_with(&format!("{}:", extra.display())),
             "profile PATH addition missing: {path:?}"
         );
-        assert!(path.contains("/usr/local/bin"), "{path:?}");
+        // System profile layouts differ between distros (Arch includes
+        // /usr/local/bin, GitHub's Ubuntu image may not); the key contract is
+        // that the imported profile PATH and ~/.bashrc addition survive.
+        assert!(path.contains("/usr/bin"), "{path:?}");
     }
 
     // A broken profile must not stop a login shell from starting: the bash
@@ -1025,7 +1118,11 @@ fn literal_braces_parameter_expansion_and_hints() {
     assert!(stderr(&o).contains("bash -c"), "{}", stderr(&o));
     let o = run_c(dir.path(), "local x=1");
     assert!(!o.status.success());
-    assert!(stderr(&o).contains("hint:"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("only be used in a function"),
+        "{}",
+        stderr(&o)
+    );
 }
 
 #[test]
@@ -1137,14 +1234,10 @@ fn compatibility_audit_regressions() {
         out
     );
 
-    // Process substitution is rejected with a clear hint.
+    // Process substitution works (diff exits 1 when the streams differ).
     let o = run_c(dir.path(), "diff <(echo a) <(echo b)");
-    assert!(!o.status.success());
-    assert!(
-        stderr(&o).contains("process substitution"),
-        "{}",
-        stderr(&o)
-    );
+    assert_eq!(code(&o), 1);
+    assert!(stdout(&o).contains("1c1"), "{}", stdout(&o));
 }
 
 #[test]
@@ -1368,7 +1461,7 @@ fn audit_pass4_to_8_regressions() {
         ("cat <<EOF\nno end", ""),
         ("echo hi |", ""),
         ("echo `echo", ""),
-        ("f() { echo hi; }", "bash -c"),
+        ("f() { echo hi }", "requires ';'"),
         ("echo $((1/0))", "division"),
     ] {
         let o = run_c(dir.path(), code);
@@ -1466,6 +1559,410 @@ fn case_parameter_expansions_and_exit_trap() {
     );
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(stdout(&o), "got:L1\ngot:L2\n");
+}
+
+#[test]
+fn subshells_fork_isolation_pipelines_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    // Variables, environment, cwd, options and positional params are isolated.
+    let o = run_c(
+        dir.path(),
+        "x=outer; (x=inner; echo $x); echo $x; cd /tmp; (cd /; pwd); pwd",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "inner\nouter\n/\n/tmp\n");
+    let o = run_c(
+        dir.path(),
+        "set -- a b; (set -- c d; echo \"$@\"); echo \"$@\";(export SUB_ONLY=1; echo $SUB_ONLY); echo \"[$SUB_ONLY]\"",
+    );
+    assert_eq!(stdout(&o), "c d\na b\n1\n[]\n");
+    // exit in a subshell does not exit the parent; status propagates.
+    let o = run_c(
+        dir.path(),
+        "(exit 3); echo parent=$?; (false) && echo no; echo $?",
+    );
+    assert_eq!(stdout(&o), "parent=3\n1\n");
+    assert!(o.status.success());
+    // Conditions, loops and case inside subshells.
+    let o = run_c(dir.path(), "if (exit 0); then echo cond; fi");
+    assert_eq!(stdout(&o), "cond\n");
+    let o = run_c(dir.path(), "while (false); do echo no; done; echo done");
+    assert_eq!(stdout(&o), "done\n");
+    let o = run_c(
+        dir.path(),
+        "(case x in a) echo A;; x) echo X;; esac) | tr a-z A-Z",
+    );
+    assert_eq!(stdout(&o), "X\n");
+    let o = run_c(dir.path(), "(echo $(case x in x) echo inner;; esac))");
+    assert_eq!(stdout(&o), "inner\n");
+    // Pure-process and value pipelines, including negation and pipefail.
+    let o = run_c(dir.path(), "(echo a; echo b) | tr a-z A-Z");
+    assert_eq!(stdout(&o), "A\nB\n");
+    let o = run_c(dir.path(), "echo hi | (read x; echo \"got:$x\")");
+    assert_eq!(stdout(&o), "got:hi\n");
+    let o = run_c(dir.path(), "range(1, 3) | (wc -l)");
+    assert_eq!(stdout(&o), "3\n");
+    let o = run_c(dir.path(), "! (exit 1); echo $?; ! (exit 0); echo $?");
+    assert_eq!(stdout(&o), "0\n1\n");
+    let o = run_c(dir.path(), "set -o pipefail; (exit 5) | cat; echo $?");
+    assert_eq!(stdout(&o), "5\n");
+    // Redirections and heredocs attached to the group.
+    let o = run_c(
+        dir.path(),
+        "(echo out; echo err >&2) > both.txt 2>&1; cat both.txt; (cat) < both.txt",
+    );
+    assert_eq!(stdout(&o), "out\nerr\nout\nerr\n");
+    let o = run_c(dir.path(), "(cat) <<EOF\nhello\nEOF");
+    assert_eq!(stdout(&o), "hello\n");
+    // Background job and traps.
+    let o = run_c(dir.path(), "(exit 4) & p=$!; wait $p; echo $?");
+    assert_eq!(stdout(&o), "4\n");
+    let o = run_c(
+        dir.path(),
+        "trap 'echo parent' EXIT; (trap 'echo child' EXIT; echo body); echo after",
+    );
+    assert_eq!(stdout(&o), "body\nchild\nafter\nparent\n");
+    // `$$` stays the top-level shell pid; BASHPID changes in the child.
+    let o = run_c(
+        dir.path(),
+        "a=$$; b=$( (echo $$) ); [ \"$a\" = \"$b\" ] && echo same; [ \"$BASHPID\" != \"$( (echo $BASHPID) )\" ] && echo diff",
+    );
+    assert_eq!(stdout(&o), "same\ndiff\n");
+    // Parent dies with set -e on a failing subshell; child isolated.
+    let o = run_c(dir.path(), "set -e; (false); echo no");
+    assert!(!o.status.success());
+    assert_eq!(stdout(&o), "");
+    // Syntax errors: empty group and unclosed paren are rejected loudly.
+    let o = run_c(dir.path(), "()");
+    assert!(!o.status.success());
+    let o = run_c(dir.path(), "(echo hi");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("unclosed"), "{}", stderr(&o));
+}
+
+#[test]
+fn process_substitution_input_output_redirs_and_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    // Input process substitution as arguments.
+    let o = run_c(dir.path(), "cat <(echo hi)");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "hi\n");
+    let o = run_c(
+        dir.path(),
+        "diff <(printf 'a\\nb\\n') <(printf 'a\\nc\\n'); echo rc=$?",
+    );
+    assert_eq!(stdout(&o), "2c2\n< b\n---\n> c\nrc=1\n");
+    let o = run_c(
+        dir.path(),
+        "paste <(printf 'a\\nb\\n') <(printf '1\\n2\\n')",
+    );
+    assert_eq!(stdout(&o), "a\t1\nb\t2\n");
+    // A process substitution word is one argument and yields a /dev/fd path.
+    let o = run_c(dir.path(), "echo <(echo hi)");
+    assert!(stdout(&o).starts_with("/dev/fd/"), "{:?}", stdout(&o));
+    let o = run_c(dir.path(), "wc -l <(printf 'a\\nb\\n') | awk '{print $1}'");
+    assert_eq!(stdout(&o), "2\n");
+    // Redirection target: `< <(...)` and `read`.
+    let o = run_c(dir.path(), "cat < <(echo hi)");
+    assert_eq!(stdout(&o), "hi\n");
+    let o = run_c(dir.path(), "read x < <(echo hi); echo \"[$x]\"");
+    assert_eq!(stdout(&o), "[hi]\n");
+    let o = run_c(
+        dir.path(),
+        "while read -r l; do echo \"L:$l\"; done < <(printf 'x\\ny\\n')",
+    );
+    assert_eq!(stdout(&o), "L:x\nL:y\n");
+    // Nested and compound content inside the substitution.
+    let o = run_c(
+        dir.path(),
+        "cat <(echo $(cat <(echo nested))); cat <(case x in x) echo ok;; esac)",
+    );
+    assert_eq!(stdout(&o), "nested\nok\n");
+    // Output process substitution feeding a consumer.
+    let o = run_c(
+        dir.path(),
+        "printf 'a\\nb\\n' | tee >(wc -l > count.txt) >/dev/null; sleep 0.25; cat count.txt",
+    );
+    assert_eq!(stdout(&o), "2\n");
+    let o = run_c(
+        dir.path(),
+        "(echo a; echo b) > >(tr a-z A-Z > up.txt); sleep 0.25; cat up.txt",
+    );
+    assert_eq!(stdout(&o), "A\nB\n");
+    // Descriptors are closed after the command finishes.
+    let o = run_c(
+        dir.path(),
+        "p=<(echo hi); true; [ -e \"$p\" ] && echo leaked || echo clean",
+    );
+    assert_eq!(stdout(&o), "clean\n");
+    // Background use and command substitution composition.
+    let o = run_c(dir.path(), "cat <(sleep 0.05; echo bg) & wait; echo done");
+    assert_eq!(stdout(&o), "bg\ndone\n");
+    let o = run_c(dir.path(), "echo \"$(cat <(echo inside))\"");
+    assert_eq!(stdout(&o), "inside\n");
+    // Malformed process substitution is rejected loudly.
+    let o = run_c(dir.path(), "cat <()");
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("empty process substitution"),
+        "{}",
+        stderr(&o)
+    );
+    let o = run_c(dir.path(), "cat <(echo hi");
+    assert!(!o.status.success());
+    let o = run_c(dir.path(), "echo hi > >(cat");
+    assert!(!o.status.success());
+}
+
+#[test]
+fn brace_groups_and_compound_pipelines_and_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    // Brace group standalone runs in the current shell.
+    let o = run_c(dir.path(), "x=1; { x=2; echo \"in=$x\"; }; echo \"out=$x\"");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "in=2\nout=2\n");
+    let o = run_c(dir.path(), "cd /tmp; { cd /; pwd; }; pwd");
+    assert_eq!(stdout(&o), "/\n/\n");
+    let o = run_c(dir.path(), "{ echo a; echo b; } > out; cat out");
+    assert_eq!(stdout(&o), "a\nb\n");
+    let o = run_c(dir.path(), "{ cat <<EOF\n}\nEOF\n}");
+    assert_eq!(stdout(&o), "}\n");
+    let o = run_c(dir.path(), "{ echo $(echo sub); }");
+    assert_eq!(stdout(&o), "sub\n");
+    // Piped/backgrounded brace groups fork, so mutations stay isolated.
+    let o = run_c(dir.path(), "x=1; { x=2; echo $x; } | cat; echo $x");
+    assert_eq!(stdout(&o), "2\n1\n");
+    let o = run_c(dir.path(), "{ echo a; } | { tr a-z A-Z; }");
+    assert_eq!(stdout(&o), "A\n");
+    let o = run_c(dir.path(), "echo hi | { read l; echo \"brace:$l\"; }");
+    assert_eq!(stdout(&o), "brace:hi\n");
+    let o = run_c(dir.path(), "{ echo bg; } & wait; echo after");
+    assert_eq!(stdout(&o), "bg\nafter\n");
+    let o = run_c(dir.path(), "! { false; }; echo $?; ! { true; }; echo $?");
+    assert_eq!(stdout(&o), "0\n1\n");
+    // Compound statements as pipeline stages.
+    let o = run_c(dir.path(), "if true; then echo yes; fi | tr a-z A-Z");
+    assert_eq!(stdout(&o), "YES\n");
+    let o = run_c(
+        dir.path(),
+        "for i in 1 2 3; do echo $i; done | while read l; do echo \"L$l\"; done",
+    );
+    assert_eq!(stdout(&o), "L1\nL2\nL3\n");
+    let o = run_c(
+        dir.path(),
+        "case x in x) echo X;; *) echo O;; esac | tr a-z A-Z",
+    );
+    assert_eq!(stdout(&o), "X\n");
+    let o = run_c(
+        dir.path(),
+        "set -o pipefail; for i in 1; do false; done | true; echo $?",
+    );
+    assert_eq!(stdout(&o), "1\n");
+    let o = run_c(
+        dir.path(),
+        "if true; then echo hi; fi | each { |l| print(l) }",
+    );
+    assert_eq!(stdout(&o), "hi\n");
+    // Compounds in &&/|| chains keep current-shell mutations for single stages.
+    let o = run_c(
+        dir.path(),
+        "for i in 1 2; do x=$i; echo $i; done && echo done; echo x=$x",
+    );
+    assert_eq!(stdout(&o), "1\n2\ndone\nx=2\n");
+    let o = run_c(dir.path(), "if true; then false; fi || echo fallback");
+    assert_eq!(stdout(&o), "fallback\n");
+    let o = run_c(dir.path(), "true && if true; then echo yes; fi");
+    assert_eq!(stdout(&o), "yes\n");
+    let o = run_c(dir.path(), "false || for i in 1 2; do echo $i; done");
+    assert_eq!(stdout(&o), "1\n2\n");
+    let o = run_c(dir.path(), "true && { echo yes; }");
+    assert_eq!(stdout(&o), "yes\n");
+    let o = run_c(dir.path(), "! if true; then false; fi; echo $?");
+    assert_eq!(stdout(&o), "0\n");
+    let o = run_c(
+        dir.path(),
+        "if for i in 1; do false; done; then echo no; else echo yes; fi",
+    );
+    assert_eq!(stdout(&o), "yes\n");
+    let o = run_c(dir.path(), "if { x=9; true; }; then echo $x; fi");
+    assert_eq!(stdout(&o), "9\n");
+    let o = run_c(
+        dir.path(),
+        "if true; then cat <<EOF\ninside\nEOF\nfi | tr a-z A-Z",
+    );
+    assert_eq!(stdout(&o), "INSIDE\n");
+    // rsh map/closure literals are still expressions, not brace groups.
+    let o = run_c(dir.path(), "let m = {a: 42}; print(m.a)");
+    assert_eq!(stdout(&o), "42\n");
+    let o = run_c(dir.path(), "let f = { |x| x * 2 }; print(f(21))");
+    assert_eq!(stdout(&o), "42\n");
+    // Errors: brace groups need a separator before `}`; empty groups fail.
+    let o = run_c(dir.path(), "{ echo hi }");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("requires ';'"), "{}", stderr(&o));
+    let o = run_c(dir.path(), "{ ; }");
+    assert!(!o.status.success());
+    let o = run_c(dir.path(), "if true; then echo hi");
+    assert!(!o.status.success());
+}
+
+#[test]
+fn bash_style_shell_functions_local_return_and_recursion() {
+    let dir = tempfile::tempdir().unwrap();
+    // Definition forms and positional parameters.
+    let o = run_c(dir.path(), "f() { echo hi; }; f");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "hi\n");
+    let o = run_c(dir.path(), "function f { echo fnkw; }; f");
+    assert_eq!(stdout(&o), "fnkw\n");
+    let o = run_c(dir.path(), "f() { echo \"a:$1 b:$2 n:$#\"; }; f x 'y z'");
+    assert_eq!(stdout(&o), "a:x b:y z n:2\n");
+    let o = run_c(
+        dir.path(),
+        "f() { for a in \"$@\"; do echo \"[$a]\"; done; }; f a 'b c'",
+    );
+    assert_eq!(stdout(&o), "[a]\n[b c]\n");
+    // Locals: hide globals, do not leak, dynamic scoping across nested calls.
+    let o = run_c(
+        dir.path(),
+        "f() { local x=inner; echo $x; }; x=outer; f; echo $x",
+    );
+    assert_eq!(stdout(&o), "inner\nouter\n");
+    let o = run_c(
+        dir.path(),
+        "f() { local x=1; g() { echo \"g=$x\"; x=2; }; g; echo \"f=$x\"; }; x=0; f; echo \"out=$x\"",
+    );
+    assert_eq!(stdout(&o), "g=1\nf=2\nout=0\n");
+    let o = run_c(
+        dir.path(),
+        "f() { y=5; }; f; echo \"[$y]\"; f() { local z=1; }; f; echo \"[${z:-unset}]\"",
+    );
+    assert_eq!(stdout(&o), "[5]\n[unset]\n");
+    let o = run_c(
+        dir.path(),
+        "f() { local x; read -r x; echo \"x=$x\"; }; echo hi | f",
+    );
+    assert_eq!(stdout(&o), "x=hi\n");
+    // Exported locals are restored after the call; prefix env is temporary.
+    let o = run_c(
+        dir.path(),
+        "export FOO=global; f() { local FOO=local; export FOO; sh -c 'echo child=$FOO'; }; f; sh -c 'echo after=$FOO'",
+    );
+    assert_eq!(stdout(&o), "child=local\nafter=global\n");
+    let o = run_c(
+        dir.path(),
+        "f() { echo \"$FOO\"; }; FOO=bar f; echo \"[$FOO]\"",
+    );
+    assert_eq!(stdout(&o), "bar\n[]\n");
+    // return statuses from normal/chain/loop/condition contexts.
+    let o = run_c(
+        dir.path(),
+        "f() { return 3; echo no; }; f; echo $?; f() { false; return $?; }; f; echo $?",
+    );
+    assert_eq!(stdout(&o), "3\n1\n");
+    let o = run_c(
+        dir.path(),
+        "f() { true && return 4; }; f; echo $?; f() { if true; then return 5; fi; }; f; echo $?",
+    );
+    assert_eq!(stdout(&o), "4\n5\n");
+    let o = run_c(
+        dir.path(),
+        "f() { for i in 1 2; do if [ $i = 2 ]; then return 6; fi; done; }; f; echo $?",
+    );
+    assert_eq!(stdout(&o), "6\n");
+    let o = run_c(
+        dir.path(),
+        "f() { (return 5); echo \"in=$?\"; }; f; echo out=$?",
+    );
+    assert_eq!(stdout(&o), "in=5\nout=0\n");
+    // Recursion with arithmetic positional parameters and command substitution.
+    let o = run_c(
+        dir.path(),
+        "fact() { if [ $1 -le 1 ]; then echo 1; else echo $(( $1 * $(fact $(( $1 - 1 )) ) )); fi; }; fact 6",
+    );
+    assert_eq!(stdout(&o), "720\n");
+    // type/command/unset visibility.
+    let o = run_c(
+        dir.path(),
+        "f() { echo hi; }; type -t f; command -v f; unset -f f; type -t f || echo gone",
+    );
+    assert_eq!(stdout(&o), "function\nf\ngone\n");
+    // Pipelines, background, redirections, command substitution, subshells.
+    let o = run_c(
+        dir.path(),
+        "f() { echo one; echo two; }; f | tr a-z A-Z; g() { read -r l; echo \"got:$l\"; }; echo hi | g",
+    );
+    assert_eq!(stdout(&o), "ONE\nTWO\ngot:hi\n");
+    let o = run_c(
+        dir.path(),
+        "f() { echo one; return 3; }; set -o pipefail; f | cat; echo $?",
+    );
+    assert_eq!(stdout(&o), "one\n3\n");
+    let o = run_c(dir.path(), "f() { echo bg; }; f & wait; echo after");
+    assert_eq!(stdout(&o), "bg\nafter\n");
+    let o = run_c(
+        dir.path(),
+        "f() { echo orig; }; (f() { echo new; }; f); f; (f)",
+    );
+    assert_eq!(stdout(&o), "new\norig\norig\n");
+    let o = run_c(dir.path(), "f() { x=2; echo $x; }; x=1; f | cat; echo $x");
+    assert_eq!(stdout(&o), "2\n1\n");
+    // Syntax / usage errors are reported loudly and non-zero.
+    let o = run_c(dir.path(), "local x=1");
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("only be used in a function"),
+        "{}",
+        stderr(&o)
+    );
+    let o = run_c(dir.path(), "f() { echo hi }");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("requires ';'"), "{}", stderr(&o));
+    let o = run_c(dir.path(), "f() { echo hi;");
+    assert!(!o.status.success());
+}
+
+#[test]
+fn bash_regex_operator_rematch_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(dir.path(), "[[ abc =~ b ]] && echo match || echo no");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "match\n");
+    let o = run_c(dir.path(), "[[ abc =~ z ]]; echo $?");
+    assert_eq!(stdout(&o), "1\n");
+    let o = run_c(
+        dir.path(),
+        "[[ abc =~ ^a(.c)$ ]]; echo \"${BASH_REMATCH[0]}|${BASH_REMATCH[1]}|${#BASH_REMATCH[@]}\"",
+    );
+    assert_eq!(stdout(&o), "abc|bc|2\n");
+    let o = run_c(
+        dir.path(),
+        "[[ abc =~ (x)?(b) ]]; echo \"[${BASH_REMATCH[0]}] [${BASH_REMATCH[1]}] [${BASH_REMATCH[2]}]\"",
+    );
+    assert_eq!(stdout(&o), "[b] [] [b]\n");
+    let o = run_c(
+        dir.path(),
+        "[[ abc =~ (b) ]]; [[ abc =~ z ]]; echo \"${#BASH_REMATCH[@]}\"",
+    );
+    assert_eq!(stdout(&o), "0\n");
+    // Quoted RHS is literal; unquoted is ERE; backslash escapes work.
+    let o = run_c(
+        dir.path(),
+        "[[ axb =~ a.b ]] && echo ere; [[ axb =~ \"a.b\" ]] || echo literal; [[ 'a+b' =~ a\\+b ]] && echo escaped",
+    );
+    assert_eq!(stdout(&o), "ere\nliteral\nescaped\n");
+    let o = run_c(dir.path(), "p='^a.c$'; [[ abc =~ $p ]] && echo var");
+    assert_eq!(stdout(&o), "var\n");
+    // Invalid regex reports a clean diagnostic and status 2.
+    let o = run_c(dir.path(), "[[ abc =~ ( ]]");
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("regex:"), "{}", stderr(&o));
+    let o = run_c(dir.path(), "[[ abc =~ ]]");
+    assert_eq!(code(&o), 2);
+    // Single-bracket `[` does not implement =~.
+    let o = run_c(dir.path(), "[ abc =~ b ]");
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("unknown operator"), "{}", stderr(&o));
 }
 
 #[test]

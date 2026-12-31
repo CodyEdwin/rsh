@@ -30,6 +30,16 @@ pub struct ExpandedWord {
 }
 
 fn lookup_var(shell: &Shell, env: &EnvRef, name: &str) -> Option<String> {
+    if name == "BASHPID" {
+        return Some(std::process::id().to_string());
+    }
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+        let idx: usize = name.parse().ok()?;
+        if idx == 0 {
+            return Some(shell.arg0.clone());
+        }
+        return shell.positional.get(idx - 1).cloned();
+    }
     if let Some(v) = env.borrow().get(name) {
         return Some(v.to_text());
     }
@@ -106,43 +116,12 @@ fn find_matching_brace_char(chars: &[char], open: usize) -> Option<usize> {
 }
 
 /// Index of the `)` matching the `(` at `open`, honouring quotes and nested
-/// parentheses. Used for `$(...)`.
+/// parentheses, substitutions, heredocs and case patterns. Used for `$(...)`.
 fn find_matching_paren(chars: &[char], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escape = false;
-    let mut j = open;
-    while j < chars.len() {
-        let c = chars[j];
-        if let Some(q) = quote {
-            if q == '"' && escape {
-                escape = false;
-            } else if q == '"' && c == '\\' {
-                escape = true;
-            } else if c == q {
-                quote = None;
-            }
-            j += 1;
-            continue;
-        }
-        match c {
-            '\\' => {
-                j += 2;
-                continue;
-            }
-            '\'' | '"' => quote = Some(c),
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(j);
-                }
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    None
+    let text: String = chars.iter().collect();
+    let byte_open: usize = chars[..open].iter().map(|c| c.len_utf8()).sum();
+    let byte_close = crate::lang::cmdline::find_matching_paren(&text, byte_open)?;
+    Some(text[..byte_close].chars().count())
 }
 
 /// Closing backtick for the one at `open` (an escaped backtick inside does
@@ -498,6 +477,29 @@ fn replace_expansion(
     out
 }
 
+/// Split `NAME[index]` into `(NAME, index)` when the name is an identifier.
+fn split_subscript(s: &str) -> Option<(&str, &str)> {
+    let open = s.find('[')?;
+    if !s.ends_with(']') {
+        return None;
+    }
+    let name = &s[..open];
+    if !is_ident(name) {
+        return None;
+    }
+    Some((name, &s[open + 1..s.len() - 1]))
+}
+
+/// Visible list items for a variable (BASH_REMATCH and other list values).
+fn list_items(env: &EnvRef, name: &str) -> Vec<String> {
+    match env.borrow().get(name) {
+        Some(Value::List(items)) => items.iter().map(|v| v.to_text()).collect(),
+        Some(Value::Str(s)) => vec![s],
+        Some(Value::Nil) | None => Vec::new(),
+        Some(other) => vec![other.to_text()],
+    }
+}
+
 /// Evaluate `${...}` with source at `chars[start] == '$'` and
 /// `chars[start + 1] == '{'`. Returns the expanded value and the index just
 /// past the closing `}`.
@@ -523,8 +525,21 @@ pub(crate) fn eval_braced_param(
     if inner == "@" || inner == "*" {
         return Ok((positional_joined(shell), end));
     }
-    // `${#NAME}` / `${#1}`: length in characters.
+    // `${#NAME}` / `${#1}` / `${#NAME[@]}` / `${#NAME[0]}`.
     if let Some(rest) = inner.strip_prefix('#') {
+        if let Some((base, subscript)) = split_subscript(rest) {
+            let items = list_items(env, base);
+            if subscript == "@" || subscript == "*" {
+                return Ok((items.len().to_string(), end));
+            } else if let Ok(idx) = subscript.parse::<usize>() {
+                let len = items.get(idx).map(|s| s.chars().count()).unwrap_or(0);
+                return Ok((len.to_string(), end));
+            }
+            return Err(RshError::at(
+                format!("unsupported array subscript '${{{inner}}}'"),
+                span,
+            ));
+        }
         let value = if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
             let index: usize = rest.parse().unwrap_or(0);
             positional_at(shell, index)
@@ -574,6 +589,21 @@ pub(crate) fn eval_braced_param(
     }
     let name = &inner[..n];
     let rest = &inner[n..];
+    // Array-style subscript: `${NAME[0]}`, `${NAME[@]}` (used by BASH_REMATCH).
+    if let Some(subscript) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let items = list_items(env, name);
+        let value = if subscript == "@" || subscript == "*" {
+            items.join(" ")
+        } else if let Ok(idx) = subscript.parse::<usize>() {
+            items.get(idx).cloned().unwrap_or_default()
+        } else {
+            return Err(RshError::at(
+                format!("unsupported array subscript '${{{inner}}}'"),
+                span,
+            ));
+        };
+        return Ok((value, end));
+    }
     if rest.is_empty() {
         return match name_value {
             Some(v) => Ok((v, end)),
@@ -723,6 +753,78 @@ pub(crate) fn eval_braced_param(
         _ => unreachable!(),
     };
     Ok((result, end))
+}
+
+/// Evaluate `<(cmd)` / `>(cmd)` starting at `<` or `>` (chars[*i]) and advance
+/// past the closing `)`. Returns the `/dev/fd/N` path handed to the command;
+/// the descriptor is kept in `shell.proc_substs` until the pipeline finishes.
+fn expand_process_subst(
+    shell: &mut Shell,
+    env: &EnvRef,
+    chars: &[char],
+    i: &mut usize,
+    span: Span,
+) -> Result<String, RshError> {
+    use std::os::fd::AsRawFd;
+    let start = *i;
+    let is_input = chars[start] == '<';
+    let open = start + 1;
+    let Some(close) = find_matching_paren(chars, open).filter(|_| chars.get(open) == Some(&'('))
+    else {
+        return Err(RshError::at("unclosed process substitution", span));
+    };
+    let inner: String = chars[open + 1..close].iter().collect();
+    let program = parse_program(&inner)
+        .map_err(|e| RshError::at(format!("process substitution: {}", e.message), span))?;
+    if program.stmts.is_empty() {
+        return Err(RshError::at(
+            "empty process substitution: expected a command inside '<( ... )'",
+            span,
+        ));
+    }
+    if !std::path::Path::new("/dev/fd").exists() {
+        return Err(RshError::at(
+            "process substitution requires /dev/fd (Linux procfs)",
+            span,
+        ));
+    }
+    let (read_end, write_end) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+        .map_err(|e| RshError::at(format!("process substitution pipe: {e}"), span))?;
+    let (parent_fd, child_io) = if is_input {
+        // `<(...)`: child's stdout writes into the pipe, parent exposes read.
+        (
+            read_end,
+            crate::exec::StageIo {
+                stdin: None,
+                stdout: Some(write_end),
+                stderr: None,
+            },
+        )
+    } else {
+        // `>(...)`: parent exposes write, child reads from the pipe.
+        (
+            write_end,
+            crate::exec::StageIo {
+                stdin: Some(read_end),
+                stdout: None,
+                stderr: None,
+            },
+        )
+    };
+    let raw = parent_fd.as_raw_fd();
+    // The command that receives `/dev/fd/N` is usually an external process;
+    // clear CLOEXEC so it inherits the descriptor. cleanup closes it later.
+    nix::fcntl::fcntl(
+        &parent_fd,
+        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+    )
+    .map_err(|e| RshError::at(format!("process substitution fd: {e}"), span))?;
+    let pid = crate::exec::subshell::spawn_subshell(shell, env, &program, child_io, None)
+        .map_err(|e| RshError::at(format!("process substitution: {}", e.message), span))?;
+    shell.proc_substs.push(parent_fd);
+    shell.proc_subst_pids.push(pid);
+    *i = close + 1;
+    Ok(format!("/dev/fd/{raw}"))
 }
 
 /// Evaluate `$(...)` starting at `$` (chars[*i]) and advance past `)`.
@@ -1076,6 +1178,10 @@ fn expand_word_inner(
                 let expanded = expand_dollar(shell, env, &chars, &mut i, span)?;
                 out.push_str(&expanded);
             }
+            '<' | '>' if chars.get(i + 1) == Some(&'(') => {
+                let path = expand_process_subst(shell, env, &chars, &mut i, span)?;
+                out.push_str(&path);
+            }
             '*' | '?' | '[' => {
                 glob = true;
                 out.push(ch);
@@ -1140,7 +1246,7 @@ pub fn expand_heredoc(
                     continue;
                 }
                 Some('$') => {
-                    out.push_str(&std::process::id().to_string());
+                    out.push_str(&shell.shell_pid.to_string());
                     i += 2;
                     continue;
                 }
@@ -1235,7 +1341,7 @@ fn expand_dollar(
         }
         Some('$') => {
             *i = start + 2;
-            Ok(std::process::id().to_string())
+            Ok(shell.shell_pid.to_string())
         }
         Some('#') => {
             *i = start + 2;

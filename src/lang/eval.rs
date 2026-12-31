@@ -45,6 +45,13 @@ impl Shell {
                 Flow::Normal(v) => result = v,
                 other => return Ok(other),
             }
+            if let Some(flow) = self.deferred_flow.take() {
+                return Ok(flow);
+            }
+            if let Some(code) = self.return_requested.take() {
+                self.last_status = code;
+                return Ok(Flow::Return(Value::Int(code as i64)));
+            }
             if self.exit_requested.is_some() || self.loop_action.is_some() {
                 break;
             }
@@ -75,7 +82,28 @@ impl Shell {
             }
             Stmt::ShellAssign { name, word, .. } => {
                 let value = crate::exec::expand::expand_target(self, env, &word.raw, word.span)?;
-                env.borrow_mut().assign(name, Value::Str(value));
+                let mut scope = env.borrow_mut();
+                if scope.in_function_scope() {
+                    scope.assign_shell(name, Value::Str(value));
+                } else {
+                    scope.assign(name, Value::Str(value));
+                }
+                Ok(Flow::Normal(Value::Nil))
+            }
+            Stmt::ParenWord { name, span } => {
+                if self.functions.contains_key(name) {
+                    crate::exec::functions::call_function_in_subshell(self, env, name)?;
+                    Ok(Flow::Normal(Value::Nil))
+                } else {
+                    let expr = Expr::new(ExprKind::Var(name.clone()), *span);
+                    Ok(Flow::Normal(self.eval_expr(&expr, env)?))
+                }
+            }
+            Stmt::ShellFn { name, body, .. } => {
+                self.functions.insert(
+                    name.clone(),
+                    crate::shell::ShellFunction { body: body.clone() },
+                );
                 Ok(Flow::Normal(Value::Nil))
             }
             Stmt::Fn {
@@ -564,7 +592,7 @@ impl Shell {
                     continue;
                 }
                 if next == '$' {
-                    out.push_str(&std::process::id().to_string());
+                    out.push_str(&self.shell_pid.to_string());
                     i += 2;
                     continue;
                 }
@@ -617,6 +645,8 @@ impl Shell {
                     let name: String = chars[i + 1..j].iter().collect();
                     let value = if let Some(v) = env.borrow().get(&name) {
                         v.to_text()
+                    } else if name == "BASHPID" {
+                        std::process::id().to_string()
                     } else if let Ok(v) = std::env::var(&name) {
                         v
                     } else if strict || self.nounset {

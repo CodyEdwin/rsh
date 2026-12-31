@@ -48,6 +48,18 @@ pub enum Stmt {
         body: Rc<Program>,
         span: Span,
     },
+    /// Bash-style shell function `name() { list; }`.
+    ShellFn {
+        name: String,
+        body: Rc<Program>,
+        span: Span,
+    },
+    /// Parenthesized single word `(name)`: runs a shell function in a subshell
+    /// when one exists, otherwise evaluates the rsh variable expression.
+    ParenWord {
+        name: String,
+        span: Span,
+    },
     If {
         branches: Vec<(Expr, Program)>,
         else_body: Option<Program>,
@@ -151,6 +163,30 @@ pub enum Stage {
     Expr(Expr),
     /// A command: builtin, user function or external program.
     Command(CommandStage),
+    /// A fork-isolated subshell `( ... )` with optional redirections.
+    Subshell {
+        body: Program,
+        redirs: Vec<Redir>,
+        /// Set by the parser for `! ( ... )`; the pipeline consumes it.
+        negated: bool,
+        span: Span,
+    },
+    /// A brace group `{ list; }`. Standalone it runs in the current shell;
+    /// as a pipeline/background stage it runs in a forked child.
+    Brace {
+        body: Program,
+        redirs: Vec<Redir>,
+        negated: bool,
+        span: Span,
+    },
+    /// A POSIX compound statement (`if`/`for`/`while`/`case`) used as a
+    /// pipeline or chain stage. A single-stage item still runs in the current
+    /// shell; multi-stage pipelines and background items fork it.
+    Compound {
+        stmt: Box<Stmt>,
+        negated: bool,
+        span: Span,
+    },
 }
 
 /// One shell command inside a pipeline.

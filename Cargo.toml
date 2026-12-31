@@ -1,6 +1,6 @@
 [package]
 name = "rsh"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.85"
 description = "rsh — a fast, structured shell with a ble.sh-class line editor and a powerlevel10k-style prompt"

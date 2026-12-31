@@ -380,14 +380,17 @@ fn build_editor() -> EditorBundle {
     }
 }
 
-/// Start the interactive shell.
-pub fn run_interactive() -> Result<i32, String> {
+/// Start the interactive shell. `login` selects login-only startup files
+/// (`.rsh_profile`, `.rsh_logout` and their `/etc/rsh` counterparts).
+pub fn run_interactive(login: bool) -> Result<i32, String> {
     let mut shell = Shell::new(true);
+    shell.login = login;
     shell.init_job_control();
     // v0 compatibility aliases would shadow real commands if rls is absent;
     // instead, start with no aliases and let rc files define them.
     crate::rc::load_rc(&mut shell);
     if let Some(code) = shell.exit_requested {
+        crate::rc::load_logout(&mut shell);
         return Ok(code);
     }
 
@@ -407,7 +410,10 @@ pub fn run_interactive() -> Result<i32, String> {
 
         let signal = match editor.read_line(&prompt) {
             Ok(sig) => sig,
-            Err(e) => return Err(format!("line editor: {e}")),
+            Err(e) => {
+                crate::rc::load_logout(&mut shell);
+                return Err(format!("line editor: {e}"));
+            }
         };
         match signal {
             Signal::Success(line) => {
@@ -416,6 +422,7 @@ pub fn run_interactive() -> Result<i32, String> {
                     continue;
                 }
                 if trimmed == ":q" || trimmed == ":quit" {
+                    crate::rc::load_logout(&mut shell);
                     return Ok(0);
                 }
                 let started = Instant::now();
@@ -435,6 +442,7 @@ pub fn run_interactive() -> Result<i32, String> {
                     }
                 }
                 if let Some(code) = shell.exit_requested {
+                    crate::rc::load_logout(&mut shell);
                     return Ok(code);
                 }
             }
@@ -444,6 +452,7 @@ pub fn run_interactive() -> Result<i32, String> {
             }
             Signal::CtrlD => {
                 // EOF on an empty line: leave with the last command's status.
+                crate::rc::load_logout(&mut shell);
                 return Ok(shell.last_status);
             }
             Signal::ExternalBreak(_) | Signal::HostCommand(_) => {}

@@ -24,8 +24,15 @@ rsh                 # interactive reichsh
   fi`, `for ...; do ... done`, `while`/`until`, `[[ ... ]]`, `set -e`/
   `-u`/`-o pipefail`, `case ... esac`, `${v#pat}`/`${v%pat}`/`${v:off:len}`/
   `${v//pat/rep}` expansions, `trap ... EXIT`, `command -v`, `type`, `eval`,
-  `.`/`source`, `read` and `while read ... < file`. Unsupported bash syntax
-  fails with an actionable hint instead of silently misbehaving.
+  `.`/`source`, `read` and `while read ... < file`. rsh 1.5 adds
+  **fork-isolated subshells `( ... )`**, **brace groups `{ ...; }`**,
+  **compound commands in pipelines and `&&`/`||` chains**, **bash-style shell
+  functions** (`name() { ...; }`, `function name`, `local`, `return`,
+  recursion), **process substitution `<( ... )`/`>( ... )`**, **`[[ str =~ regex ]]`**
+  with `BASH_REMATCH`, and **`rsh -n`** syntax checking. rsh has its own
+  startup files (`~/.rshrc`, `~/.rsh_env`, `~/.rsh_aliases`, `~/.rsh_functions`,
+  `~/.rsh_profile`, `~/.rsh_logout`). Unsupported bash syntax still fails with
+  an actionable hint instead of silently misbehaving.
 - **Native execution** — external commands are resolved against `PATH` and
   spawned directly (`fork`/`exec`). Pure external pipelines are real OS
   pipelines with `O_CLOEXEC` pipes and process-group job control. Bash is not
@@ -47,18 +54,18 @@ rsh                 # interactive reichsh
 - **Interactive job control** — `Ctrl-C`, `Ctrl-Z`, `jobs`, `fg`, `bg`, `wait`,
   `disown`, background `&` (including `sleep 1 & wait` on one line), and
   terminal ownership via `tcsetpgrp`.
-- **One small binary** — about 1.8 MB stripped, no runtime interpreter.
+- **One small binary** — about 2.2 MB stripped, no runtime interpreter.
 
 Measured on the development machine (release build, see [Benchmarks](#benchmarks)):
 
 | Metric | Result |
 | --- | --- |
-| `rsh -c exit` startup | median 1.03 ms, p95 1.11 ms |
-| Interactive first prompt (empty dir, includes profile-env import) | median 20.96 ms, p95 21.03 ms |
-| Interactive first prompt with aliases/rc/powerline config | median 20.96 ms, p95 21.45 ms |
+| `rsh -c exit` startup | median 1.25 ms, p95 1.70 ms |
+| Interactive first prompt (empty dir, includes profile-env import) | median 10.82 ms, p95 11.21 ms |
+| Interactive first prompt with aliases/rc/powerline config | median 10.80 ms, p95 11.06 ms |
 | Slow `git` shim (1.5 s): first prompt | under 0.9 s (prompt paints before git returns) |
 | Slow `git` shim: typing a command while git is blocked | under 0.8 s; branch appears via live repaint |
-| Release binary | 1.9 MB, stripped |
+| Release binary | 2.2 MB, stripped |
 
 ## Installation
 
@@ -112,10 +119,13 @@ Non-interactive `rsh -c` and script runs do not run the helper and stay around
 1 ms. Nested rsh processes in the same session skip the import via an internal
 marker variable.
 
-rsh's own aliases, prompt settings and startup customisations belong in
-`~/.rshrc` (rc order: `/etc/rsh/rshrc`, `~/.rshrc`, legacy names, then
-`~/.config/rsh/rc.d/*.rsh`). Bash aliases and functions are not imported. A
-broken or unreadable rsh rc is reported but never prevents the shell from
+rsh has its own startup files rather than reading bash syntax:
+`~/.rshrc` (main interactive rc), `~/.rsh_env` (exports), `~/.rsh_aliases`
+(aliases), `~/.rsh_functions` (helper functions), `~/.rsh_profile` (login
+shells) and `~/.rsh_logout` (login shells, on exit), with `/etc/rsh/`
+equivalents. See [Startup files](#startup-files-rshs-own-bashrc-family) for
+the complete order. Bash aliases and functions are not imported. A broken or
+unreadable rsh startup file is reported but never prevents the shell from
 starting.
 
 Changing your user shell does not affect system boot scripts or root's shell.
@@ -151,10 +161,22 @@ ls -la /etc | where { |l| "os-release" in l } | each { |l| print(l) }
 echo "a b c" | tr " " "\n" | sort -r
 echo data > out.txt; cat out.txt; echo more >> out.txt
 
+# Bash-style constructs (native, no bash backend)
+(cd /tmp; pwd) | tr a-z A-Z              # subshell: isolated state and cwd
+{ echo one; echo two; } > out.txt        # brace group: current shell
+for i in 1 2 3; do echo $i; done | wc -l # compound as a pipeline stage
+greet() { local who="$1"; echo "hi $who"; return 0; }
+greet rsh
+diff <(printf "a\nb\n") <(printf "a\nc\n") || true
+[[ abc123 =~ ^([a-z]+)([0-9]+)$ ]] && echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+
 # Conditionals, background jobs and exit statuses
 definitely_not_a_command || echo "fallback runs"
 sleep 1 & wait; echo done
 ```
+
+`rsh -n -c 'code'`, `rsh -n script.rsh` and `... | rsh -n` check syntax
+without executing anything (status 2 on syntax errors).
 
 Try `help` inside the shell for a compact reference.
 
@@ -226,31 +248,67 @@ A statement that is not a keyword, assignment or expression is a command line:
   `for x in ...; do ...; done`, `while ...; do ...; done`, `until ...; do
   ...; done`, `case WORD in pat|pat) ...;; *) ...;; esac`, including nesting
   and multiline layouts (each is parsed into native rsh AST nodes, not run
-  through bash)
+  through bash). They can also be used directly as pipeline stages and in
+  `&&`/`||` chains: `if ...; fi | tr a-z A-Z`, `for x in a b; do ...; done |
+  wc -l`, `done && echo ok`, `if ...; fi || fallback`
+- **subshells** `( list )`: forked with the OS copy-on-write image, so
+  variables, environment, functions, options, traps, working directory and
+  positional parameters are isolated; `exit` in a subshell never exits the
+  parent; statuses propagate; nesting, redirections, heredocs, `! ( ... )`,
+  background `( ... ) &`, pure-process pipelines, mixed value pipelines and
+  command substitution all work. In command position, `(true)`/`(false)`/
+  `(pwd)`/`(cd /tmp && pwd)`/`(ls)`/`(if ...; fi)` are subshells; pure rsh
+  expression grouping such as `(x)`, `(1 + 2)`, `(false || true)`,
+  `(ls("/"))` remains an expression (and `(name)` runs a shell function when
+  one exists, otherwise reads the variable)
+- **brace groups** `{ list; }`: require `;` or a newline before `}` (maps and
+  closures such as `{a: 1}` / `{ |x| x * 2 }` stay rsh expressions). Standalone
+  they run in the current shell (variable/cwd changes persist); in a pipeline
+  or background they run in a forked child so parent state stays isolated. A
+  missing separator reports an actionable error
+- **bash-style shell functions**: `name() { list; }`, `function name { ...; }`
+  and `function name() { ...; }`. Calls temporarily set positional parameters
+  (`$1`, `$@`, `$#`), `local NAME[=VALUE]` creates dynamically scoped locals
+  (nested calls see caller locals; non-local assignments update/create globals
+  and exported locals are restored on return), `return [N]` returns a status
+  (also inside loops/`if`/`&&` chains), recursion works, functions are
+  inherited by subshells and visible to `type -t` (`function`), `command -v`
+  and `unset -f`. The rsh `fn name(params) { ... }` language remains unchanged
+- **process substitution** `<(cmd)` and `>(cmd)`: creates a pipe and forked
+  child, exposes `/dev/fd/N` as a shell word or redirection target (`diff
+  <(a) <(b)`, `cat < <(echo hi)`, `while read l; do ...; done < <(cmd)`,
+  `tee >(wc -l > count)`, `echo hi > >(tr a-z A-Z)`), keeps the descriptor
+  inheritable across `exec`, and closes it after the command/pipeline (with
+  non-blocking child reaping)
 - `[ ... ]`, `[[ ... ]]` and `test` expressions with file predicates,
   string/integer comparisons (including `[[ a < b ]]` with `!`, `&&`, `||`
-  and parentheses; `[[ ]]` adds glob pattern matching for `==`/`!=`)
+  and parentheses; `[[ ]]` adds glob pattern matching for `==`/`!=` and POSIX
+  ERE matching for `=~`). `[[ str =~ regex ]]` sets `BASH_REMATCH` to the full
+  match plus capture groups indexed `0..N` (`${BASH_REMATCH[0]}`,
+  `${BASH_REMATCH[1]}`, `${#BASH_REMATCH[@]}`, `${BASH_REMATCH[@]}`); a quoted
+  regex RHS is matched literally, unquoted backslash escapes like `a\+b` work,
+  failed matches clear the list, and invalid regexes print a clean `rsh: [[:
+  regex: ...` diagnostic with status 2
 - compound commands accept trailing redirections (`for x in ...; done > out
   2>&1`, `if ...; fi &> log`); scripts take positional arguments (`rsh
   script.rsh a b`) expanded as `$0`..`$9`, `${10}`, `$#`, `$@`, `$*`,
   `$!` (last background PID), with `"$@"` expanding to one argument per
-  positional; `wait PID` collects a background job's exit status
+  positional; `wait PID` collects a background job's exit status. `$((...))`
+  understands positional operands such as `$(( $1 - 1 ))`
 - `|` pipelines, `&&` / `||` chains, pipeline negation `! cmd` (including
   `if ! cmd; then ...`), `;` and newline separators, trailing `&` for
   background jobs (`cmd1 & cmd2` works; each `&` backgrounds its pipeline)
 - `^cmd` forces the external binary even when a builtin has the same name
   (e.g. `^sort -r`)
 
-Subshell syntax `( ... )`, process substitution `<(...)`, brace groups
-`{ ...; }`, arrays, `case` fallthrough (`;&`/`;;&`), `[[ ... =~ ... ]]`
-regex matching and less common parameter expansions (e.g. `${v^^}`) are not
-implemented; unsupported forms report an error or a hint suggesting
-`bash -c '...'` instead of being passed through literally. Pipelines/`&&`
-chains attached directly after a compound command (`if ...; fi | cat` or
-`done && echo`) are not parsed yet; put the compound on its own statement or
-use `bash -c`. In `[[ $x == $pattern ]]` the right-hand side is always
-treated as a glob pattern (quoting the pattern does not force a literal
-comparison).
+Remaining limitations: bash arrays (`arr=(...)`, `${arr[@]}` assignment),
+`case` fallthrough (`;&`/`;;&`), less common parameter expansions such as
+`${v^^}`/`${v,,}`/`${!var}`/`${var@Q}`, `>|` noclobber redirection, signal-trap
+dispatch (accepted as no-ops), and heredocs attached directly to a compound
+statement. In `[[ $x == $pattern ]]` the right-hand side is always treated as
+a glob pattern (quoting the pattern does not force a literal comparison).
+Unsupported forms report an error or an actionable hint suggesting `bash -c
+'...'` instead of being passed through literally.
 
 Pipelines are either **pure external** (real OS pipes, direct terminal I/O,
 job control) or **value pipelines** when any stage is a builtin or rsh
@@ -275,9 +333,9 @@ external utility.
 
 Command builtins: `.`, `[`, `[[`, `alias`, `bg`, `cd`, `command`, `disown`,
 `each`, `echo`, `env`, `eval`, `exit`, `export`, `fg`, `first`, `help`, `jobs`,
-`json`, `last`, `len`, `map`, `open`, `print`, `prompt`, `pwd`, `quit`, `read`,
-`save`, `set`, `skip`, `sort`, `source`, `take`, `test`, `trap`, `type`,
-`unalias`, `unset`, `wait`, `where`.
+`json`, `last`, `len`, `local`, `map`, `open`, `print`, `prompt`, `pwd`,
+`quit`, `read`, `return`, `save`, `set`, `shift`, `skip`, `sort`, `source`,
+`take`, `test`, `trap`, `type`, `unalias`, `unset`, `wait`, `where`.
 
 POSIX-style builtins and options:
 
@@ -292,7 +350,14 @@ POSIX-style builtins and options:
   `trap 'CMD' EXIT` (dispatched at exit of `-c`/scripts/stdin; signal traps
   accepted as no-ops); `break`/`continue` also work as commands
   (`[ cond ] && break`) inside POSIX loops
-- `test`, `[` and `[[` for file, string and integer expressions
+- `test`, `[` and `[[` for file, string and integer expressions, including
+  `[[ str =~ regex ]]` with `BASH_REMATCH`
+- `local [NAME[=VALUE]]...` inside shell functions, `return [N]`, and
+  `unset [-v|-f] NAME` (`-f` removes a shell function)
+- Shell functions (`name() { ...; }`) take precedence over builtins/external
+  commands in command position; `^name` and `command name` force the external
+  binary (or builtin for `command name`), while `command -v name` and `type -t
+  name` report `function`.
 
 Bash-style `NAME=value` assignments (no spaces around `=`) use shell word
 expansion (e.g. `ID=arch`, `GREETING="hello $USER"`); `NAME = expr` with
@@ -319,21 +384,44 @@ updates the process environment for children; `unset` removes it. `alias` /
 commands). `exit [CODE]` and `quit` stop the shell with the given status (or the
 last status).
 
-### Aliases and rc files
+### Startup files (rsh's own `.bashrc` family)
 
-Interactive shells source, in order:
+rsh uses native rsh scripts with its own names instead of bash's startup
+files. Interactive shells source, in order (a missing file is skipped):
 
-1. `/etc/rsh/rshrc`
-2. `~/.rshrc`
-3. legacy names: `/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh`,
-   `/etc/rsh/reichrc.rsh`, `~/.config/rsh/reichrc.rsh`, `~/.reichrc.rsh`
-4. `~/.config/rsh/rc.d/*.rsh` (sorted)
+1. `/etc/rsh/rsh_profile` (login shells only)
+2. `/etc/rsh/rsh_env` — environment exports
+3. `/etc/rsh/rsh_aliases` — aliases
+4. `/etc/rsh/rsh_functions` — helper functions
+5. `/etc/rsh/rshrc` — system rc
+6. `~/.rsh_profile` (login shells only) — login environment
+7. `~/.rsh_env` — environment exports
+8. `~/.rsh_aliases` — aliases
+9. `~/.rsh_functions` — helper functions
+10. `~/.rshrc` — main interactive rc
+11. legacy names: `/etc/rsh/rc.rsh`, `~/.config/rsh/rc.rsh`,
+    `/etc/rsh/reichrc.rsh`, `~/.config/rsh/reichrc.rsh`, `~/.reichrc.rsh`
+12. `~/.config/rsh/rc.d/*.rsh` (sorted)
 
-They are ordinary rsh scripts:
+Login interactive shells also run `/etc/rsh/rsh_logout` and then
+`~/.rsh_logout` when they exit. These files are ordinary rsh scripts, so
+`~/.rsh_aliases`, `~/.rsh_env` and the rest can use any rsh syntax:
 
 ```rsh
+# ~/.rsh_env
+export EDITOR=vim
+export PAGER=less
+
+# ~/.rsh_aliases
 alias gs='git status'
 alias ll='ls -l'
+
+# ~/.rsh_functions
+mkcd() { cd "$1"; }
+greet() { local who="${1:-world}"; echo "hello $who"; }
+
+# ~/.rshrc
+alias gs='git status --short'
 export EDITOR=vim
 prompt segments status user path git duration
 prompt rsegments time battery
@@ -343,9 +431,15 @@ prompt symbol '❯'
 prompt transient on
 ```
 
+A login shell is started with `rsh -l`/`rsh --login`, `rsh -il`, or an
+`argv[0]` beginning with `-` (as login(1) does). `.rsh_profile` and
+`.rsh_logout` are only read for login interactive shells; `rsh -c`, scripts
+and stdin never load rsh rc files. Environment variables from bash's own
+login/profile files are still imported as described above, but bash aliases
+and functions are never read — define those in the rsh files.
+
 The old `~/.config/reichsh/config.toml` is no longer read; migrate its
-`[prompt]` settings to `prompt ...` lines in `~/.rshrc`. Non-interactive modes
-(`-c`, scripts, stdin) do not load rc files.
+`[prompt]` settings to `prompt ...` lines in `~/.rshrc`.
 
 ### Job control and statuses
 
@@ -455,10 +549,10 @@ It covers:
 
 - `rsh -c exit` startup, 60 runs — median/p95 printed and budgeted (< 20 ms);
   about 1 ms because non-interactive modes skip profile import
-- interactive first prompt in an empty directory, 7 runs — median ~21 ms,
-  p95 ~21 ms (budget < 100 ms)
+- interactive first prompt in an empty directory, 7 runs — median ~11 ms,
+  p95 ~11 ms (budget < 100 ms)
 - interactive first prompt with a typical rc (aliases, export, powerline
-  config) — median ~21 ms, p95 ~21 ms (budget < 120 ms)
+  config) — median ~11 ms, p95 ~11 ms (budget < 120 ms)
 - a `git` shim that sleeps 1.5 s: the prompt must appear in under 0.9 s, typed
   commands must execute in under 0.8 s, and the branch must appear through an
   in-place repaint within 6 s
@@ -472,10 +566,18 @@ machine (4 cores, Arch Linux, Rust 1.101).
 
 ```sh
 cargo test                    # unit + CLI integration + PTY integration
+cargo test --release          # release-mode suites
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+tests/compat/run.sh           # 14 bash compatibility matrices (952 cases)
+bash tests/compat/diffcheck.sh  # rsh-vs-bash differential + malformed corpus
+bash tests/compat/fuzzcheck.sh  # prefix-truncation malformed-input fuzz
 ./scripts/bench.sh            # ignored performance suites + slow-git test
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs all of the above on every
+push and pull request, plus an install smoke test (`PREFIX=/usr DESTDIR=...
+./install.sh`).
 
 - Unit tests cover the lexer, parser (including adversarial token soup), command
   line parser, evaluator, builtins, expansion/globbing, job table, highlighter,
@@ -485,10 +587,19 @@ cargo clippy --all-targets -- -D warnings
   examples, native external execution, real OS pipelines (`yes | head`, 20k-line
   pipes), redirections, globs, background jobs, statuses and error handling.
 - `tests/interactive.rs` drives the binary on a pseudo-terminal: initial
-  prompt, rc aliases/settings, auto-popup completion and Tab insertion, history hints,
-  `Ctrl-R` search, multiline editing, `Ctrl-C`, `Ctrl-Z` → `jobs` → `bg` →
-  `fg`, background `&`/`wait`, and the slow-git async prompt/repaint test. The
-  PTY harness answers cursor-position queries like a real terminal.
+  prompt, rc aliases/settings, startup-file loading (`.rsh_env`/`.rsh_aliases`/
+  `.rsh_functions`/`.rsh_profile`/`.rsh_logout`), auto-popup completion and Tab
+  insertion, history hints, `Ctrl-R` search, multiline editing, `Ctrl-C`,
+  `Ctrl-Z` → `jobs` → `bg` → `fg`, background `&`/`wait`, subshell
+  isolation/background/Ctrl-C, process substitution, shell functions, and the
+  slow-git async prompt/repaint test. The PTY harness answers cursor-position
+  queries like a real terminal.
+- `tests/compat/` holds 14 bash-driven compatibility matrices (952 cases total)
+  covering the 1.0–1.4 audit corpora plus subshells, process substitution,
+  brace groups/compound pipelines, shell functions and regex. `diffcheck.sh`
+  compares rsh against bash over a curated supported-subset corpus and runs
+  malformed-input checks; `fuzzcheck.sh` runs 500+ malformed/prefix-truncated
+  inputs with a timeout, failing on panics, aborts or hangs.
 
 ## Architecture
 
@@ -496,8 +607,8 @@ cargo clippy --all-targets -- -D warnings
 src/
 ├─ main.rs            thin entry point
 ├─ cli.rs             argument parsing, -c/script/stdin/interactive dispatch
-├─ rc.rs              interactive rc loading
-├─ shell.rs           Shell state: env, aliases, status, jobs, prompt config
+├─ rc.rs              rsh-native startup/logout file loading
+├─ shell.rs           Shell state: env, aliases/functions, locals, jobs, prompt
 ├─ lang/
 │  ├─ ast.rs          AST for expressions, statements and command lines
 │  ├─ lexer.rs        expression lexer with byte spans
@@ -505,6 +616,7 @@ src/
 │  ├─ posix.rs        heredocs and bash compound-command parsing
 │  ├─ arith.rs        integer arithmetic for $((...))
 │  ├─ test.rs         test / [ / [[ expression evaluator
+│  ├─ regex.rs        POSIX ERE regcomp/regexec wrapper for [[ =~ ]]
 │  ├─ cmdline.rs      shell-word/redirection/pipeline/&&/||/& parser
 │  ├─ value.rs        values, functions, lexical environments
 │  ├─ eval.rs         evaluator (control flow, closures, operators)
@@ -512,6 +624,8 @@ src/
 ├─ exec/
 │  ├─ mod.rs          expansion, planning, native exec, pipelines, redirs
 │  ├─ expand.rs       quotes, variables, substitutions, tilde, globs, blocks
+│  ├─ subshell.rs     fork/child setup for subshells/process substitution
+│  ├─ functions.rs    shell-function call frames, locals, return, env backup
 │  ├─ capture.rs      fd-level stdout capture for $(...)
 │  └─ jobs.rs         job table, waits, tcsetpgrp/termios, jobs/fg/bg/wait
 ├─ prompt/
@@ -557,8 +671,10 @@ Intentional changes in 1.0:
   a final expression value). This makes `echo hi | tr ...; next` behave like a
   shell.
 - In command position, `true` and `false` run the commands (status semantics);
-  use `(true)` or `print(true)` to see the value. Bare top-level variables like
-  `x` are commands; use `print(x)` or `(x)` to echo a value.
+  `(true)` and `(false)` are now bash-style subshells as well, so use
+  `print(true)` / `(1 == 1)` to see the value. Bare top-level variables like
+  `x` are commands; use `print(x)` or `(x)` to echo a value (a single-word
+  `(name)` invokes a shell function when one is defined).
 - `sort`/`env` with arguments invoke the external utilities; with no arguments
   (or a sort block) they use the structured builtins. `^sort`/`^env` force the
   external binary.
@@ -573,10 +689,12 @@ Intentional changes in 1.0:
   Bash scripts run with `bash` explicitly, and `ssh host 'complex bash code'`
   is interpreted by rsh (use `bash -c '…'` for bash-only syntax).
 - Command substitution `$(...)`/backticks, `$((...))`, heredocs, here-strings,
-  fd duplication `2>&1`, `VAR=val cmd`, and common bash compound commands and
-  builtins are supported natively (see Commands and pipelines). Subshells
-  `( ... )`, process substitution, `case`/`esac`, arrays and bash-only builtins
-  (`local`, `declare`, ...) remain unsupported; run them via `bash -c '…'`.
+  fd duplication `2>&1`, `VAR=val cmd`, common bash compound commands, and
+  (new in 1.5) subshells, brace groups, compound pipelines/chains, process
+  substitution, shell functions with `local`/`return`, and `[[ =~ ]]` regex
+  are supported natively (see Commands and pipelines). Bash arrays and a few
+  rarer constructs (`declare`, `;&`/`;;&`, `${v^^}`) remain unsupported; run
+  them via `bash -c '…'`.
 - `Ctrl-Z` is fully supported for direct external pipelines and jobs, but not
   for a captured external command inside a mixed pipeline (an external command
   feeding a builtin filter such as `cat | where { ... }`); use `Ctrl-C` there.
@@ -590,9 +708,9 @@ Bash scripts are not interpreted by rsh; run them with `bash script.sh` or
 
 ## Non-goals for 1.0
 
-Full bash/POSIX syntax compatibility, sourcing `.bashrc`, Windows-native
-support, plugin/package management, an in-process bash-completion bridge, and
-terminal multiplexing. Linux is the target; the POSIX-oriented code may be
+Full bash/POSIX syntax compatibility (arrays, bash-only builtins, job-control
+extras, sourcing `.bashrc` directly), Windows-native support, plugin/package
+management, an in-process bash-completion bridge, and terminal multiplexing. Linux is the target; the POSIX-oriented code may be
 portable to macOS later.
 
 ## License

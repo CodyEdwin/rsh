@@ -3,6 +3,74 @@
 All notable user-visible changes are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.5.0 — 2026-12-31
+
+Major compatibility and AI-ergonomics release: subshells, groups, functions,
+regex, process substitution, native startup files, CI and differential/fuzz
+testing.
+
+- **Fork-isolated subshells `( ... )`:** variables, environment, functions,
+  cwd, options, traps and positional parameters are isolated by `fork`;
+  `exit` never exits the parent, statuses propagate, and nesting, redirections
+  (including heredocs), `! ( ... )`, background `&`, mixed value pipelines,
+  compound bodies, conditions/loops and command substitution work. `$$` stays
+  the parent pid while `$BASHPID` changes in the child; EXIT traps set in a
+  child run on child exit without re-running the parent trap. Ambiguity with
+  rsh expression grouping is resolved by command-word detection: `(x)`,
+  `(1 + 2)`, `(false || true)` and `(ls("/"))` stay expressions, while
+  `(true)`, `(false)`, `(pwd)`, `(cd /tmp && pwd)`, `(ls)` and compound
+  groups are subshells.
+- **Process substitution `<( ... )` / `>( ... )`:** pipe + forked child with
+  `/dev/fd/N` paths as arguments or redirection targets; descriptors are
+  marked inheritable for external children and closed after the
+  command/pipeline, with non-blocking child reaping. Works nested, in
+  heredocs, pipelines, backgrounds and command substitution.
+- **Brace groups and compound pipelines/chains:** `{ list; }` runs in the
+  current shell standalone and forks as a pipeline/background stage; `;` or a
+  newline is required before `}` so rsh map/closure literals still parse as
+  expressions. `if`/`for`/`while`/`until`/`case` compounds work as pipeline
+  stages and in `&&`/`||` chains (`if ...; fi | tr`, `done && echo`,
+  `! { false; }`, nested conditions including compound/brace conditions).
+  Flow control (`break`/`continue`/`return`) propagates through chained
+  compound stages.
+- **Bash-style shell functions:** `name() { ...; }`, `function name { ...; }`
+  and `function name() { ...; }` with positional parameters, dynamically
+  scoped `local NAME[=VALUE]` (including exported-local inheritance/restore),
+  `return [N]` (including `return $?` and returns inside chains/loops),
+  recursion, temporary prefix environment assignments, pipelines/background/
+  subshell inheritance, `unset -f`, and `type -t`/`command -v` reporting
+  `function`. The rsh `fn name(params)` language remains supported.
+- **`[[ str =~ regex ]]`:** POSIX ERE via libc `regcomp`/`regexec` with
+  `BASH_REMATCH` full match/groups/count/index expansion
+  (`${BASH_REMATCH[0]}`, `${BASH_REMATCH[1]}`, `${#BASH_REMATCH[@]}`),
+  quoted RHS treated literally, unquoted regex escapes preserved, failed
+  matches clearing the list, and invalid regexes producing a clean
+  `rsh: [[: regex: ...` diagnostic with status 2.
+- **`rsh -n` / `--noexec` syntax checking:** validates `-c` code, script files
+  and stdin without executing (status 2 on syntax errors, 127 on missing
+  files); also accepted in combined flags (`-nc`). Help, quick reference and
+  completions updated (new builtins, shell functions, keywords).
+- **rsh-native startup files:** `/etc/rsh/rsh_profile|rsh_env|rsh_aliases|
+  rsh_functions|rshrc` and `~/.rsh_profile` (login only), `~/.rsh_env`,
+  `~/.rsh_aliases`, `~/.rsh_functions`, `~/.rshrc`, plus login-only
+  `~/.rsh_logout`; legacy locations and `~/.config/rsh/rc.d/*.rsh` are still
+  loaded. Bash aliases/functions are never read.
+- **CI and testing:** `.github/workflows/ci.yml` runs fmt, clippy, debug and
+  release tests, all compatibility matrices, the differential/malformed
+  harness and an install smoke test on push/PR. `tests/compat/diffcheck.sh`
+  compares rsh vs bash on a supported-subset corpus and checks malformed
+  inputs; `tests/compat/fuzzcheck.sh` runs 500+ malformed and prefix-truncated
+  inputs against a timeout. New matrices: `10_subshell.sh` (88 cases),
+  `11_procsubst.sh` (33), `12_groups.sh` (61), `13_functions.sh` (77),
+  `14_regex.sh` (45) — 952 compatibility cases total, all passing.
+- **Fixes surfaced by the new features:** positional operands in
+  `$(( $1 - 1 ))`; builtin redirects preserve status for `type`/`command`/
+  `test`/etc. (`type -t missing >/dev/null` is still status 1); quoted RHS
+  regex literal handling; ANSI-C `$'...'` skipping in parser/regex scanning;
+  `[[ ... ]]` treated opaquely by splitters/matchers so regex parentheses and
+  `]]` in quotes are safe; `>|` noclobber remains unsupported; function
+  definitions, `local` and `return` removed from unsupported hints.
+
 ## 1.4.0 — 2026-12-31
 
 - **`case ... esac`:** bash-style case statements with glob patterns,

@@ -1,5 +1,12 @@
-//! Interactive rc file loading. Order matches rsh v0:
-//! `/etc/rsh/rshrc`, `~/.rshrc`, legacy names, then `~/.config/rsh/rc.d/*.rsh`.
+//! Interactive rc file loading.
+//!
+//! rsh has its own startup files instead of reading bash syntax. Interactive
+//! shells source, in order:
+//! `/etc/rsh/rsh_profile` (login only), `/etc/rsh/rsh_env`,
+//! `/etc/rsh/rsh_aliases`, `/etc/rsh/rsh_functions`, `/etc/rsh/rshrc`,
+//! then the matching `~/.rsh_*` files, `~/.rshrc`, legacy names and
+//! `~/.config/rsh/rc.d/*.rsh`. Login shells run `/etc/rsh/rsh_logout` and
+//! `~/.rsh_logout` when they exit.
 
 use std::path::{Path, PathBuf};
 
@@ -10,10 +17,23 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Candidate rc files in the order they are sourced.
-pub fn rc_files() -> Vec<PathBuf> {
-    let mut files = vec![PathBuf::from("/etc/rsh/rshrc")];
-    if let Some(home) = home_dir() {
+/// Build the rc file list for a given home directory and login mode.
+pub(crate) fn rc_files_in(home: Option<&Path>, login: bool) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if login {
+        files.push(PathBuf::from("/etc/rsh/rsh_profile"));
+    }
+    files.push(PathBuf::from("/etc/rsh/rsh_env"));
+    files.push(PathBuf::from("/etc/rsh/rsh_aliases"));
+    files.push(PathBuf::from("/etc/rsh/rsh_functions"));
+    files.push(PathBuf::from("/etc/rsh/rshrc"));
+    if let Some(home) = home {
+        if login {
+            files.push(home.join(".rsh_profile"));
+        }
+        files.push(home.join(".rsh_env"));
+        files.push(home.join(".rsh_aliases"));
+        files.push(home.join(".rsh_functions"));
         files.push(home.join(".rshrc"));
         // Legacy locations kept for v0 compatibility.
         files.push(PathBuf::from("/etc/rsh/rc.rsh"));
@@ -35,19 +55,47 @@ pub fn rc_files() -> Vec<PathBuf> {
     files
 }
 
+/// Candidate rc files in the order they are sourced for an interactive shell.
+pub fn rc_files() -> Vec<PathBuf> {
+    rc_files_in(home_dir().as_deref(), false)
+}
+
+/// Candidate rc files for a login shell.
+pub fn rc_files_login() -> Vec<PathBuf> {
+    rc_files_in(home_dir().as_deref(), true)
+}
+
 /// Source the rc files once for an interactive shell.
 pub fn load_rc(shell: &mut Shell) {
     if shell.rc_loaded {
         return;
     }
     shell.rc_loaded = true;
-    for path in rc_files() {
+    let files = rc_files_in(home_dir().as_deref(), shell.login);
+    for path in files {
         if !path.is_file() {
             continue;
         }
         source_file(shell, &path);
         if shell.exit_requested.is_some() {
             break;
+        }
+    }
+}
+
+/// Source logout files for a login interactive shell.
+pub fn load_logout(shell: &mut Shell) {
+    if !shell.login || shell.logout_loaded {
+        return;
+    }
+    shell.logout_loaded = true;
+    let mut files = vec![PathBuf::from("/etc/rsh/rsh_logout")];
+    if let Some(home) = home_dir() {
+        files.push(home.join(".rsh_logout"));
+    }
+    for path in files {
+        if path.is_file() {
+            source_file(shell, &path);
         }
     }
 }
@@ -79,27 +127,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rc_files_include_v0_order() {
-        // HOME is read from the environment; this only checks relative order
-        // of fixed entries and the presence of the canonical names.
-        let files = rc_files();
+    fn rc_files_have_rsh_specific_names_and_order() {
+        let home = Path::new("/home/tester");
+        let files = rc_files_in(Some(home), false);
         let strs: Vec<String> = files
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(strs[0], "/etc/rsh/rshrc");
-        let extension = std::env::var("HOME").map(|h| format!("{h}/.rshrc"));
-        if let Ok(canonical) = extension {
-            assert!(strs.contains(&canonical));
-            let pos = strs.iter().position(|s| *s == canonical).unwrap();
-            let dropin = format!("{}/.config/rsh/rc.d/", std::env::var("HOME").unwrap());
-            // Drop-ins (if any exist on this machine) sort after the legacy files.
-            for (i, s) in strs.iter().enumerate() {
-                if s.starts_with(&dropin) {
-                    assert!(i > pos);
-                }
-            }
-        }
+        let expected_prefix = [
+            "/etc/rsh/rsh_env",
+            "/etc/rsh/rsh_aliases",
+            "/etc/rsh/rsh_functions",
+            "/etc/rsh/rshrc",
+            "/home/tester/.rsh_env",
+            "/home/tester/.rsh_aliases",
+            "/home/tester/.rsh_functions",
+            "/home/tester/.rshrc",
+        ];
+        assert_eq!(&strs[..expected_prefix.len()], expected_prefix);
+        assert!(!strs.contains(&"/home/tester/.rsh_profile".to_string()));
+        assert!(!strs.contains(&"/etc/rsh/rsh_profile".to_string()));
+
+        let login = rc_files_in(Some(home), true);
+        let login_strs: Vec<String> = login
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(login_strs[0], "/etc/rsh/rsh_profile");
+        let pos_env = login_strs
+            .iter()
+            .position(|s| s == "/etc/rsh/rsh_env")
+            .unwrap();
+        let pos_profile = login_strs
+            .iter()
+            .position(|s| s == "/home/tester/.rsh_profile")
+            .unwrap();
+        let pos_env_user = login_strs
+            .iter()
+            .position(|s| s == "/home/tester/.rsh_env")
+            .unwrap();
+        let pos_rc = login_strs
+            .iter()
+            .position(|s| s == "/home/tester/.rshrc")
+            .unwrap();
+        assert!(pos_env > 0 && pos_profile > pos_env);
+        assert!(pos_env_user > pos_profile && pos_rc > pos_env_user);
     }
 
     #[test]
@@ -133,5 +205,16 @@ mod tests {
         let mut shell = Shell::new(true);
         source_file(&mut shell, &rc);
         assert!(!shell.rc_loaded);
+    }
+
+    #[test]
+    fn logout_only_runs_for_login_shells() {
+        // Exercise the guard without touching the real home directory.
+        let mut shell = Shell::new(true);
+        shell.login = false;
+        load_logout(&mut shell);
+        assert!(!shell.logout_loaded);
+        shell.login = true;
+        assert!(!shell.logout_loaded);
     }
 }

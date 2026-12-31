@@ -91,23 +91,30 @@ impl ScanState {
 /// Scan quotes, escapes, comments and bracket nesting. Used both for
 /// completeness checking and for statement splitting.
 fn scan(src: &str) -> ScanState {
-    let chars: Vec<char> = src.chars().collect();
+    let bytes = src.as_bytes();
     let mut st = ScanState::default();
     let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+    let mut pending: Vec<crate::lang::posix::HeredocHeader> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
         if st.in_comment {
-            if ch == '\n' {
+            if b == b'\n' {
                 st.in_comment = false;
+                if !pending.is_empty() {
+                    let headers = std::mem::take(&mut pending);
+                    i = crate::lang::posix::skip_heredoc_bodies(src, i + 1, &headers);
+                    continue;
+                }
             }
             i += 1;
             continue;
         }
         if let Some(q) = st.quote {
+            let ch = b as char;
             if st.escape {
                 st.escape = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' && q != '\'' {
                 st.escape = true;
             } else if ch == q {
                 st.quote = None;
@@ -115,22 +122,78 @@ fn scan(src: &str) -> ScanState {
             i += 1;
             continue;
         }
-        match ch {
-            '\\' => {
-                if i + 1 < chars.len() {
+        if b == b'['
+            && cmdline::is_double_bracket_start(src, i)
+            && crate::lang::posix::is_command_position(src, i)
+        {
+            if let Some(end) = cmdline::skip_double_bracket(bytes, i) {
+                i = end;
+                continue;
+            }
+            st.bracket += 1;
+            break;
+        }
+        match b {
+            b'\\' => {
+                if i + 1 < bytes.len() {
                     i += 2;
                     continue;
                 }
                 st.trailing_backslash = true;
             }
-            '\'' | '"' => st.quote = Some(ch),
-            '#' if prev.is_none_or(char::is_whitespace) => st.in_comment = true,
-            '{' => st.curly += 1,
-            '}' => st.curly -= 1,
-            '(' => st.paren += 1,
-            ')' => st.paren -= 1,
-            '[' => st.bracket += 1,
-            ']' => st.bracket -= 1,
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                if let Some(end) = crate::lang::cmdline::skip_ansi_c_quote(bytes, i) {
+                    i = end;
+                    continue;
+                }
+                st.quote = Some('\'');
+                break;
+            }
+            b'\'' | b'"' => st.quote = Some(b as char),
+            b'#' if prev.is_none_or(|p| p.is_ascii_whitespace()) => st.in_comment = true,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if let Some(end) = crate::lang::cmdline::skip_dollar_paren(bytes, i) {
+                    i = end;
+                    continue;
+                }
+                st.paren += 1;
+                break;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if let Some(end) = crate::lang::cmdline::skip_braced_param(bytes, i) {
+                    i = end;
+                    continue;
+                }
+                st.curly += 1;
+                break;
+            }
+            b'\n' => {
+                if !pending.is_empty() {
+                    let headers = std::mem::take(&mut pending);
+                    i = crate::lang::posix::skip_heredoc_bodies(src, i + 1, &headers);
+                    continue;
+                }
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
+                if let Some(h) = crate::lang::posix::parse_heredoc_at(src, i) {
+                    i = h.end;
+                    pending.push(h);
+                    continue;
+                }
+            }
+            b'{' => st.curly += 1,
+            b'}' => st.curly -= 1,
+            b'(' => {
+                if let Some(close) = crate::lang::cmdline::find_matching_paren(src, i) {
+                    i = close + 1;
+                    continue;
+                }
+                st.paren += 1;
+                break;
+            }
+            b')' => st.paren -= 1,
+            b'[' => st.bracket += 1,
+            b']' => st.bracket -= 1,
             _ => {}
         }
         i += 1;
@@ -139,23 +202,33 @@ fn scan(src: &str) -> ScanState {
 }
 
 /// Find the matching `}` for the `{` at byte offset `open_pos`.
-/// Returns the byte offset of the closing brace.
+/// Returns the byte offset of the closing brace. Honors quotes, escapes,
+/// comments, nested braces, `$(...)`/`${...}` substitutions and heredoc
+/// bodies (whose literal text must not close the group).
 pub fn find_matching_brace(src: &str, open_pos: usize) -> Option<usize> {
     if src.as_bytes().get(open_pos) != Some(&b'{') {
         return None;
     }
     let bytes = src.as_bytes();
+    let len = bytes.len();
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
     let mut escape = false;
     let mut comment = false;
+    let mut pending: Vec<crate::lang::posix::HeredocHeader> = Vec::new();
     let mut i = open_pos;
     let mut prev: Option<u8> = None;
-    while i < bytes.len() {
+    while i < len {
         let b = bytes[i];
         if comment {
             if b == b'\n' {
                 comment = false;
+                if !pending.is_empty() {
+                    let headers = std::mem::take(&mut pending);
+                    i = crate::lang::posix::skip_heredoc_bodies(src, i + 1, &headers);
+                    prev = Some(b'\n');
+                    continue;
+                }
             }
             prev = Some(b);
             i += 1;
@@ -164,7 +237,7 @@ pub fn find_matching_brace(src: &str, open_pos: usize) -> Option<usize> {
         if let Some(q) = quote {
             if escape {
                 escape = false;
-            } else if b == b'\\' {
+            } else if b == b'\\' && q != b'\'' {
                 escape = true;
             } else if b == q {
                 quote = None;
@@ -173,14 +246,59 @@ pub fn find_matching_brace(src: &str, open_pos: usize) -> Option<usize> {
             i += 1;
             continue;
         }
+        if b == b'['
+            && cmdline::is_double_bracket_start(src, i)
+            && crate::lang::posix::is_command_position(src, i)
+        {
+            if let Some(end) = cmdline::skip_double_bracket(bytes, i) {
+                prev = Some(b']');
+                i = end;
+                continue;
+            }
+        }
         match b {
             b'\\' => {
                 prev = Some(b);
                 i += 2;
                 continue;
             }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                if let Some(end) = crate::lang::cmdline::skip_ansi_c_quote(bytes, i) {
+                    prev = Some(b'\'');
+                    i = end;
+                    continue;
+                }
+            }
             b'\'' | b'"' => quote = Some(b),
             b'#' if prev.is_none_or(|p| p.is_ascii_whitespace()) => comment = true,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if let Some(end) = crate::lang::cmdline::skip_dollar_paren(bytes, i) {
+                    prev = Some(b')');
+                    i = end;
+                    continue;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if let Some(end) = crate::lang::cmdline::skip_braced_param(bytes, i) {
+                    prev = Some(b'}');
+                    i = end;
+                    continue;
+                }
+            }
+            b'\n' if !pending.is_empty() => {
+                let headers = std::mem::take(&mut pending);
+                i = crate::lang::posix::skip_heredoc_bodies(src, i + 1, &headers);
+                prev = Some(b'\n');
+                continue;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
+                if let Some(h) = crate::lang::posix::parse_heredoc_at(src, i) {
+                    i = h.end;
+                    pending.push(h);
+                    prev = Some(b'F');
+                    continue;
+                }
+            }
             b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
@@ -448,6 +566,17 @@ fn first_word_end(s: &str) -> usize {
                 i = j;
                 continue;
             }
+            b'<' | b'>' if bytes.get(i + 1) == Some(&b'(') => {
+                // Process substitution is part of the same shell word even
+                // when it contains whitespace: `x=<(echo hi)`.
+                match crate::lang::cmdline::find_matching_paren(s, i + 1) {
+                    Some(close) => {
+                        i = close + 1;
+                        continue;
+                    }
+                    None => return bytes.len(),
+                }
+            }
             b' ' | b'\t' | b'\r' | b'\n' => return i,
             _ => {}
         }
@@ -531,7 +660,7 @@ const STATEMENT_KEYWORDS: &[&str] = &[
     "let", "fn", "if", "else", "for", "while", "return", "break", "continue",
 ];
 
-/// True for bash-style `name() { ... }` function definitions.
+/// True for bash-style `name() { ... }` (also `name () {`) function definitions.
 fn looks_like_bash_function(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes
@@ -541,17 +670,234 @@ fn looks_like_bash_function(s: &str) -> bool {
         return false;
     }
     let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'(') {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b')') {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b'{')
+}
+
+/// Parse a bash-style function definition: `name() { list; }`,
+/// `function name { list; }` or `function name() { list; }`.
+fn parse_shell_function(source: &str) -> Result<Stmt, ParseError> {
+    let span = Span::new(0, source.len());
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let keyword_form = source.starts_with("function")
+        && bytes
+            .get("function".len())
+            .is_none_or(|b| b.is_ascii_whitespace());
+    if keyword_form {
+        i = "function".len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    let name_start = i;
+    if bytes
+        .get(i)
+        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_'))
+    {
+        return Err(ParseError {
+            message: "expected a function name".into(),
+            span: Span::new(i, source.len()),
+            incomplete: false,
+        });
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+        i += 1;
+    }
+    let name = source[name_start..i].to_string();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'(') {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b')') {
+            return Err(ParseError {
+                message: "expected ')' after '(' in function definition (bash functions take no parameter list)".into(),
+                span: Span::new(i, source.len()),
+                incomplete: false,
+            });
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    } else if !keyword_form {
+        return Err(ParseError {
+            message: "expected '()' after function name".into(),
+            span: Span::new(i, source.len()),
+            incomplete: false,
+        });
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return Err(ParseError {
+            message: format!("expected '{{' to start the body of function '{name}'"),
+            span: Span::new(i, source.len()),
+            incomplete: i >= bytes.len(),
+        });
+    }
+    let brace = i;
+    let Some(close) = find_matching_brace(source, brace) else {
+        return Err(ParseError {
+            message: format!("unclosed function body for '{name}' (missing '}}')"),
+            span: Span::new(brace, source.len()),
+            incomplete: true,
+        });
+    };
+    let inner = &source[brace + 1..close];
+    let last = inner.trim_end_matches([' ', '\t', '\r']).as_bytes().last();
+    if !matches!(last, Some(b';' | b'\n')) {
+        return Err(ParseError {
+            message: format!(
+                "function body requires ';' or a newline before '}}' (e.g. `{name}() {{ cmd; }}`)"
+            ),
+            span: Span::new(brace, close + 1),
+            incomplete: false,
+        });
+    }
+    let body = parse_program_commands(inner)?;
+    if body.stmts.is_empty() {
+        return Err(ParseError {
+            message: format!("function '{name}' has an empty body"),
+            span: Span::new(brace, close + 1),
+            incomplete: false,
+        });
+    }
+    let tail = source[close + 1..].trim();
+    if !tail.is_empty() {
+        return Err(ParseError {
+            message: "unexpected text after function definition (redirections on function definitions are not supported; put them on the call or inside the body)".into(),
+            span: Span::new(close + 1, source.len()),
+            incomplete: false,
+        });
+    }
+    Ok(Stmt::ShellFn {
+        name,
+        body: Rc::new(body),
+        span,
+    })
+}
+
+/// True when `inner` names an executable found on PATH.
+fn executable_in_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(name);
+        std::fs::metadata(candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    })
+}
+
+/// True when a parenthesized statement should run as a bash-style subshell
+/// rather than an rsh expression grouping. `(x)` and `(1 + 2)` stay
+/// expressions, while groups whose command word is a builtin, keyword-like
+/// command or PATH executable (e.g. `(cd /tmp && pwd)`, `(true)`, `(ls)`,
+/// `(if ...; fi)`) are subshells. An rsh call/index/field like `(ls("/"))`
+/// is still an expression because the word is followed directly by `(`,
+/// `[` or `.`.
+fn paren_command_group(source: &str) -> bool {
+    let t = source.trim();
+    if !t.starts_with('(') || !t.ends_with(')') {
+        return false;
+    }
+    let inner = t[1..t.len() - 1].trim();
+    if inner.is_empty() {
+        return false;
+    }
+    if inner.starts_with("! ") || inner.starts_with("!\t") {
+        return true;
+    }
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    if bytes
+        .first()
+        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_'))
+    {
+        return false;
+    }
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
     }
-    if bytes.get(i) != Some(&b'(') || bytes.get(i + 1) != Some(&b')') {
+    // A directly attached `(`, `[` or `.` makes this an rsh expression
+    // (call/index/field) such as `(ls("/"))` or `(x.y)`.
+    if matches!(bytes.get(i), Some(b'(' | b'[' | b'.')) {
         return false;
     }
-    let mut j = i + 2;
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
+    let word = &inner[..i];
+    if crate::lang::builtins::is_command_builtin(word) {
+        return true;
     }
-    bytes.get(j) == Some(&b'{')
+    if matches!(word, "true" | "false") {
+        // Bare `(true)`/`(false)` are subshells (bash status semantics), while
+        // `(false || true)` stays an rsh boolean expression.
+        return inner.trim() == word;
+    }
+    if matches!(
+        word,
+        "return" | "local" | "if" | "for" | "while" | "until" | "case"
+    ) {
+        return true;
+    }
+    executable_in_path(word)
+}
+
+/// If `source` is exactly `(identifier)`, return the identifier. Used to
+/// disambiguate `(f)` between a subshell calling shell function `f` and the
+/// rsh variable-display expression `(x)`; the evaluator decides at runtime.
+fn paren_word_identifier(source: &str) -> Option<String> {
+    let t = source.trim();
+    if !t.starts_with('(') || !t.ends_with(')') {
+        return None;
+    }
+    let inner = t[1..t.len() - 1].trim();
+    let bytes = inner.as_bytes();
+    if bytes.is_empty()
+        || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+/// True when `source` starts with a parenthesized command group (possibly
+/// followed by redirections or pipeline operators), e.g. `(cat) < in`.
+fn starts_with_command_group(source: &str) -> bool {
+    let t = source.trim_start();
+    if !t.starts_with('(') {
+        return false;
+    }
+    let Some(close) = crate::lang::cmdline::find_matching_paren(t, 0) else {
+        return false;
+    };
+    paren_command_group(&t[..=close])
 }
 
 /// True for `! cmd` (bang followed by whitespace). `!expr` without a space
@@ -600,11 +946,36 @@ fn has_top_level_pipe(s: &str) -> bool {
                 comment = true;
                 i += 1;
             }
-            b'{' | b'(' | b'[' => {
+            b'(' => {
+                if let Some(close) = crate::lang::cmdline::find_matching_paren(s, i) {
+                    i = close + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if let Some(end) = crate::lang::cmdline::skip_dollar_paren(bytes, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if let Some(end) = crate::lang::cmdline::skip_braced_param(bytes, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'{' | b'[' => {
                 depth += 1;
                 i += 1;
             }
-            b'}' | b')' | b']' => {
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b')' => {
                 depth -= 1;
                 i += 1;
             }
@@ -660,11 +1031,36 @@ fn has_top_level_command_operator(s: &str) -> bool {
                 comment = true;
                 i += 1;
             }
-            b'{' | b'(' | b'[' => {
+            b'(' => {
+                if let Some(close) = crate::lang::cmdline::find_matching_paren(s, i) {
+                    i = close + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if let Some(end) = crate::lang::cmdline::skip_dollar_paren(bytes, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if let Some(end) = crate::lang::cmdline::skip_braced_param(bytes, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'{' | b'[' => {
                 depth += 1;
                 i += 1;
             }
-            b'}' | b')' | b']' => {
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b')' => {
                 depth -= 1;
                 i += 1;
             }
@@ -1266,13 +1662,6 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
             incomplete: false,
         });
     }
-    if word == "function" {
-        return Err(ParseError {
-            message: "bash 'function' syntax is not supported; use `fn name(params) { ... }` or run via bash -c '...'".into(),
-            span: Span::new(0, source.len()),
-            incomplete: false,
-        });
-    }
     if matches!(
         word,
         "then" | "do" | "done" | "fi" | "elif" | "else" | "esac"
@@ -1285,17 +1674,42 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
             incomplete: false,
         });
     }
-    if crate::lang::posix::is_compound_statement(source) {
-        return crate::lang::posix::parse_compound(source);
+    if crate::lang::posix::is_brace_group_statement(source) {
+        return cmdline::parse_command_line(source).map(Stmt::Command);
     }
-    if looks_like_bash_function(source) {
-        return Err(ParseError {
-            message: "bash function syntax 'name() { ... }' is not supported; use `fn name(params) { ... }` or run via bash -c '...'".into(),
-            span: Span::new(0, source.len()),
-            incomplete: false,
-        });
+    if crate::lang::posix::is_compound_statement(source) {
+        let end = crate::lang::posix::find_compound_end(source, 0)?;
+        match crate::lang::posix::parse_compound(source) {
+            Ok(stmt) => return Ok(stmt),
+            Err(e) => {
+                let tail = end.map(|e| &source[e..]).unwrap_or("");
+                if tail.contains(['|', '&']) {
+                    return cmdline::parse_command_line(source).map(Stmt::Command);
+                }
+                return Err(e);
+            }
+        }
+    }
+    if word == "function" || looks_like_bash_function(source) {
+        return parse_shell_function(source);
     }
     if STATEMENT_KEYWORDS.contains(&word) && !looks_like_assignment(source) {
+        if word == "return" {
+            // Keep rsh `return expr` working, but fall back to the shell
+            // command form for `return $?`, `return "$x"`, etc.
+            let parsed = Parser::new(source).and_then(|mut parser| {
+                let stmt = parser.parse_statement()?;
+                parser.expect_end()?;
+                Ok(stmt)
+            });
+            match parsed {
+                Ok(stmt) => return Ok(stmt),
+                Err(e) if !e.incomplete => {
+                    return cmdline::parse_command_line(source).map(Stmt::Command);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let mut parser = Parser::new(source)?;
         let stmt = parser.parse_statement()?;
         parser.expect_end()?;
@@ -1363,11 +1777,39 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
             source.as_bytes().first(),
             Some(b'0'..=b'9' | b'"' | b'\'' | b'!' | b'-')
         ) && !has_top_level_pipe(source);
-        if unambiguous_expr || !has_top_level_command_operator(source) {
-            let mut parser = Parser::new(source)?;
-            let expr = parser.parse_expr(0)?;
-            parser.expect_end()?;
-            return Ok(Stmt::Expr(expr));
+        if (unambiguous_expr || !has_top_level_command_operator(source))
+            && !paren_command_group(source)
+            && !starts_with_command_group(source)
+        {
+            if let Some(name) = paren_word_identifier(source) {
+                return Ok(Stmt::ParenWord {
+                    name,
+                    span: Span::new(0, source.len()),
+                });
+            }
+            let parsed = Parser::new(source).and_then(|mut parser| {
+                let expr = parser.parse_expr(0)?;
+                parser.expect_end()?;
+                Ok(Stmt::Expr(expr))
+            });
+            match parsed {
+                Ok(stmt) => return Ok(stmt),
+                // `( ... )` is a subshell when the contents are not a pure
+                // rsh expression; let the command-line parser handle it.
+                Err(e) if source.starts_with('(') && !e.incomplete => {}
+                Err(e) if source.starts_with('{') && !e.incomplete => {
+                    if crate::lang::parser::find_matching_brace(source, 0).is_some() {
+                        return Err(ParseError {
+                            message: "brace group requires ';' or a newline before '}' (maps/ closures use `{ key: value }` / `{ |x| ... }`)".into(),
+                            span: Span::new(0, source.len()),
+                            incomplete: false,
+                        });
+                    }
+                    // Not a map/closure or brace group: let the command parser
+                    // report the syntax problem.
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
     // Command line: let the command parser decide.

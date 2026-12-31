@@ -13,8 +13,9 @@ use crate::shell::Shell;
 pub const COMMAND_BUILTINS: &[&str] = &[
     ".", ":", "[", "[[", "alias", "bg", "break", "cd", "command", "continue", "disown", "each",
     "echo", "env", "eval", "exit", "export", "fg", "first", "help", "jobs", "json", "last", "len",
-    "map", "open", "print", "prompt", "pwd", "quit", "read", "save", "set", "shift", "skip",
-    "sort", "source", "take", "test", "trap", "type", "unalias", "unset", "wait", "where",
+    "local", "map", "open", "print", "prompt", "pwd", "quit", "read", "return", "save", "set",
+    "shift", "skip", "sort", "source", "take", "test", "trap", "type", "unalias", "unset", "wait",
+    "where",
 ];
 
 /// Expression builtins installed as native functions in the global scope.
@@ -707,8 +708,10 @@ pub fn run_builtin(
             }
             Ok(Value::Nil)
         }
-        "export" => bi_export(env, args),
-        "unset" => bi_unset(env, args),
+        "export" => bi_export(shell, env, args),
+        "unset" => bi_unset(shell, env, args),
+        "local" => bi_local(shell, env, args),
+        "return" => bi_return(shell, args),
         "source" | "." => bi_source(shell, env, args),
         ":" => Ok(Value::Nil),
         "shift" => bi_shift(shell, args),
@@ -717,9 +720,9 @@ pub fn run_builtin(
         "eval" => bi_eval(shell, env, args),
         "type" => bi_type(shell, env, args),
         "command" => bi_command(shell, env, args, &input),
-        "read" => bi_read(shell, args, &input),
+        "read" => bi_read(shell, env, args, &input),
         "trap" => bi_trap(shell, args),
-        "test" | "[" | "[[" => bi_test(shell, name, args),
+        "test" | "[" | "[[" => bi_test(shell, env, name, args),
         "prompt" => {
             match shell.prompt.apply_command(args) {
                 Ok(Some(msg)) => {
@@ -946,43 +949,172 @@ fn bi_alias(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
     Ok(Value::Nil)
 }
 
-fn bi_export(env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
+/// Assign a variable for a shell builtin: dynamic in function frames (update
+/// a local/caller-local or create a global), otherwise the current scope.
+fn assign_var(env: &EnvRef, name: &str, value: Value) {
+    let mut scope = env.borrow_mut();
+    if scope.in_function_scope() {
+        scope.assign_shell(name, value);
+    } else {
+        scope.define(name.to_string(), value);
+    }
+}
+
+fn is_valid_shell_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn bi_export(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
     for item in args {
+        if item == "--" {
+            continue;
+        }
         if let Some((name, value)) = item.split_once('=') {
             let name = name.trim();
             if name.is_empty() {
                 return Err(RshError::new("export: empty variable name"));
             }
             let value = strip_quotes(value);
-            // SAFETY: environment mutation happens on the main shell thread.
-            unsafe {
-                std::env::set_var(name, &value);
-            }
-            env.borrow_mut().define(name.to_string(), Value::Str(value));
+            assign_var(env, name, Value::Str(value.clone()));
+            crate::exec::functions::export_env_var(shell, name, &value);
         } else if !item.trim().is_empty() {
             // `export NAME` marks an existing value for export by copying it
             // into the process environment when a value exists.
             let name = item.trim();
             if let Some(v) = env.borrow().get(name) {
                 let text = v.to_text();
-                unsafe {
-                    std::env::set_var(name, &text);
-                }
+                crate::exec::functions::export_env_var(shell, name, &text);
             }
         }
     }
     Ok(Value::Nil)
 }
 
-fn bi_unset(env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
-    for name in args {
-        let name = name.trim();
-        // SAFETY: environment mutation happens on the main shell thread.
-        unsafe {
-            std::env::remove_var(name);
-        }
-        env.borrow_mut().remove_local(name);
+fn unset_variable(env: &EnvRef, name: &str) {
+    // SAFETY: environment mutation happens on the shell thread.
+    unsafe {
+        std::env::remove_var(name);
     }
+    env.borrow_mut().unset_visible(name);
+}
+
+fn bi_unset(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
+    let mut mode_function = false;
+    let mut mode_variable = false;
+    let mut names: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--" => {}
+            "-f" => mode_function = true,
+            "-v" => mode_variable = true,
+            s if s.starts_with('-') && s.len() > 1 => {
+                if s[1..].chars().all(|c| c == 'f' || c == 'v') {
+                    for c in s[1..].chars() {
+                        if c == 'f' {
+                            mode_function = true;
+                        } else {
+                            mode_variable = true;
+                        }
+                    }
+                } else {
+                    return Err(RshError::new(format!("unset: invalid option '{s}'")));
+                }
+            }
+            other => names.push(other),
+        }
+    }
+    for name in names {
+        let name = name.trim();
+        if mode_function {
+            shell.functions.remove(name);
+            continue;
+        }
+        if mode_variable {
+            unset_variable(env, name);
+            continue;
+        }
+        // Plain `unset NAME`: remove the variable if present, otherwise a
+        // shell function of that name.
+        let had_var = env.borrow().get(name).is_some();
+        if had_var {
+            unset_variable(env, name);
+        } else {
+            shell.functions.remove(name);
+        }
+    }
+    Ok(Value::Nil)
+}
+
+fn bi_local(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
+    if shell.function_depth == 0 {
+        eprintln!("rsh: local: can only be used in a function");
+        shell.last_status = 1;
+        return Ok(Value::Nil);
+    }
+    let frame = match shell.local_frames.last() {
+        Some(frame) => frame.clone(),
+        None => env.clone(),
+    };
+    for arg in args {
+        if arg == "--" {
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            eprintln!("rsh: local: unsupported option '{arg}'");
+            shell.last_status = 2;
+            return Ok(Value::Nil);
+        }
+        let (name, value, has_value) = match arg.split_once('=') {
+            Some((name, value)) => (name, value, true),
+            None => (arg.as_str(), "", false),
+        };
+        if !is_valid_shell_name(name) {
+            eprintln!("rsh: local: `{arg}`: not a valid identifier");
+            shell.last_status = 1;
+            return Ok(Value::Nil);
+        }
+        // A local that shadows an exported global inherits the export
+        // attribute (bash semantics): children see the local value until the
+        // function returns and the previous environment is restored.
+        if has_value && std::env::var_os(name).is_some() {
+            crate::exec::functions::backup_process_env(shell, name);
+            // SAFETY: environment mutation happens on the shell thread.
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        frame
+            .borrow_mut()
+            .define(name.to_string(), Value::Str(value.to_string()));
+    }
+    Ok(Value::Nil)
+}
+
+fn bi_return(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
+    if shell.function_depth == 0 {
+        eprintln!("rsh: return: can only `return' from a function or sourced script");
+        shell.last_status = 2;
+        return Ok(Value::Nil);
+    }
+    let code = if let Some(arg) = args.first() {
+        match arg.trim().parse::<i32>() {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!("rsh: return: {arg}: numeric argument required");
+                shell.last_status = 2;
+                return Ok(Value::Nil);
+            }
+        }
+    } else {
+        shell.last_status
+    };
+    shell.last_status = code;
+    shell.return_requested = Some(code);
     Ok(Value::Nil)
 }
 
@@ -1163,6 +1295,13 @@ fn lookup_command(shell: &Shell, env: &EnvRef, name: &str) -> Option<CommandInfo
             kind: "alias",
         });
     }
+    if shell.functions.contains_key(name) {
+        return Some(CommandInfo {
+            long: "a shell function".to_string(),
+            short: name.to_string(),
+            kind: "function",
+        });
+    }
     if is_command_builtin(name) {
         return Some(CommandInfo {
             long: "a shell builtin".to_string(),
@@ -1335,7 +1474,12 @@ fn bi_command(
     }
 }
 
-fn bi_read(shell: &mut Shell, args: &[String], input: &Option<Value>) -> Result<Value, RshError> {
+fn bi_read(
+    shell: &mut Shell,
+    env: &EnvRef,
+    args: &[String],
+    input: &Option<Value>,
+) -> Result<Value, RshError> {
     let mut names: Vec<String> = Vec::new();
     let mut raw = false;
     let mut i = 0usize;
@@ -1402,10 +1546,7 @@ fn bi_read(shell: &mut Shell, args: &[String], input: &Option<Value>) -> Result<
     let trimmed = text.trim();
     let fields: Vec<&str> = trimmed.split_whitespace().collect();
     if names.len() == 1 {
-        shell
-            .env
-            .borrow_mut()
-            .define(names[0].clone(), Value::Str(trimmed.to_string()));
+        assign_var(env, &names[0], Value::Str(trimmed.to_string()));
     } else {
         for (idx, name) in names.iter().enumerate() {
             let value = if idx + 1 == names.len() {
@@ -1413,17 +1554,19 @@ fn bi_read(shell: &mut Shell, args: &[String], input: &Option<Value>) -> Result<
             } else {
                 fields.get(idx).map(|s| s.to_string()).unwrap_or_default()
             };
-            shell
-                .env
-                .borrow_mut()
-                .define(name.clone(), Value::Str(value));
+            assign_var(env, name, Value::Str(value));
         }
     }
     shell.last_status = 0;
     Ok(Value::Nil)
 }
 
-fn bi_test(shell: &mut Shell, name: &str, args: &[String]) -> Result<Value, RshError> {
+fn bi_test(
+    shell: &mut Shell,
+    env: &EnvRef,
+    name: &str,
+    args: &[String],
+) -> Result<Value, RshError> {
     let mut words = args;
     match name {
         "[" => {
@@ -1446,11 +1589,18 @@ fn bi_test(shell: &mut Shell, name: &str, args: &[String]) -> Result<Value, RshE
         }
         _ => {}
     }
-    let result = if name == "[[" {
-        crate::lang::test::eval_bash(words)
+    let (result, captures) = if name == "[[" {
+        match crate::lang::test::eval_bash_capture(words) {
+            Ok((value, captures)) => (Ok(value), captures),
+            Err(e) => (Err(e), None),
+        }
     } else {
-        crate::lang::test::eval(words)
+        (crate::lang::test::eval(words), None)
     };
+    if let Some(captures) = captures {
+        let list = Value::list(captures.into_iter().map(Value::Str).collect());
+        assign_var(env, "BASH_REMATCH", list);
+    }
     match result {
         Ok(true) => shell.last_status = 0,
         Ok(false) => shell.last_status = 1,
@@ -1475,9 +1625,17 @@ rsh quick reference
   a && b || c                    conditionals       cmd &  background job
   $(cmd) `cmd` $((1+2))          substitution and arithmetic
   if ...; then ...; fi           for x in ...; do ...; done
+  ( ... )                        isolated subshell (fork)
+  { ...; }                       brace group (current shell; forked in pipes)
+  f() { ...; } / function f { ... }   shell function; local x=1; return N
+  <(cmd) / >(cmd)                process substitution (/dev/fd/N)
+  [[ str =~ regex ]]             POSIX ERE; ${BASH_REMATCH[0]}, ${BASH_REMATCH[1]}
+  rsh -n -c CODE | rsh -n FILE | ... | rsh -n   syntax check only
   FOO=bar cmd                    prefix environment        [[ -f x && -d y ]]
   command -v NAME / type NAME / set -e / set -o pipefail / eval / read
   jobs / fg / bg / wait / disown job control
+Startup files: ~/.rshrc, ~/.rsh_env, ~/.rsh_aliases, ~/.rsh_functions,
+               ~/.rsh_profile / ~/.rsh_logout (login), /etc/rsh/*
 Prompt:
   prompt segments status user path git
   prompt rsegments time battery
@@ -1486,8 +1644,8 @@ Prompt:
   prompt symbol '❯'
   prompt transient on|off
 Builtins: alias, bg, cd, disown, each, echo, env, exit, export, fg, first, help, jobs, json,
-          last, len, map, open, print, prompt, pwd, quit, save, skip, sort, source, take,
-          unalias, unset, wait, where
+          last, len, local, map, open, print, prompt, pwd, quit, read, return, save, set,
+          shift, skip, sort, source, take, test, trap, type, unalias, unset, wait, where
 ";
 
 #[cfg(test)]

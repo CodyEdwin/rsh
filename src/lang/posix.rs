@@ -120,6 +120,7 @@ pub fn find_heredocs(text: &str) -> Vec<HeredocHeader> {
     let mut escape = false;
     let mut comment = false;
     let mut paren_depth = 0i32;
+    let mut brace_depth = 0i32;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -148,9 +149,26 @@ pub fn find_heredocs(text: &str) -> Vec<HeredocHeader> {
             }
             b'\'' | b'"' => quote = Some(b),
             b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => comment = true,
+            c if (c.is_ascii_alphabetic() || c == b'_')
+                && paren_depth <= 0
+                && brace_depth <= 0
+                && is_command_position(text, i) =>
+            {
+                // Heredocs inside a compound statement belong to its body and
+                // are parsed when that compound is parsed; skip the whole
+                // compound here so the top-level line is not truncated.
+                if let Ok(Some(end)) = find_compound_end(text, i) {
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
             b'(' => paren_depth += 1,
             b')' => paren_depth -= 1,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth -= 1,
             b'<' if paren_depth <= 0
+                && brace_depth <= 0
                 && bytes.get(i + 1) == Some(&b'<')
                 && bytes.get(i + 2) == Some(&b'<') =>
             {
@@ -158,6 +176,7 @@ pub fn find_heredocs(text: &str) -> Vec<HeredocHeader> {
                 continue;
             }
             b'<' if paren_depth <= 0
+                && brace_depth <= 0
                 && bytes.get(i + 1) == Some(&b'<')
                 && bytes.get(i + 2) != Some(&b'<') =>
             {
@@ -328,6 +347,55 @@ fn ends_with_continuation(s: &str) -> bool {
 /// splitter this keeps heredoc bodies attached to their command and bash
 /// keyword blocks (`if ... fi`, `for ... done`) together.
 #[allow(unused_assignments)]
+/// True when byte offset `start` in `src` is at a command position: start of
+/// input, after a statement/pipeline operator, newline, `{`, `(`, `!`, or a
+/// bash control keyword that introduces a command (`then`, `do`, `else`,
+/// `elif`). Used to recognize compound commands and brace groups in pipelines.
+pub(crate) fn is_command_position(src: &str, start: usize) -> bool {
+    let bytes = src.as_bytes();
+    let mut j = start;
+    while j > 0 && matches!(bytes[j - 1], b' ' | b'\t' | b'\r') {
+        j -= 1;
+    }
+    if j == 0 {
+        return true;
+    }
+    let prev = bytes[j - 1];
+    if matches!(prev, b'\n' | b';' | b'|' | b'&' | b'{' | b'(' | b'!') {
+        return true;
+    }
+    let mut k = j;
+    while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+        k -= 1;
+    }
+    if k < j {
+        let word = &src[k..j];
+        if matches!(
+            word,
+            "then" | "do" | "else" | "elif" | "if" | "while" | "until"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `src` is a shell brace group `{ list; }`: starts with `{`, has a
+/// matching `}`, and the text before `}` ends with `;` or a newline. Rsh map
+/// and closure literals do not have that separator and stay expressions.
+pub(crate) fn is_brace_group_statement(src: &str) -> bool {
+    let t = src.trim_start();
+    if !t.starts_with('{') {
+        return false;
+    }
+    let Some(close) = crate::lang::parser::find_matching_brace(t, 0) else {
+        return false;
+    };
+    let inner = &t[1..close];
+    let last = inner.trim_end_matches([' ', '\t', '\r']).as_bytes().last();
+    matches!(last, Some(b';' | b'\n'))
+}
+
 pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -382,61 +450,28 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
             end = i;
             continue;
         }
-        // A bash compound command at statement start is kept whole and
-        // flushed as one statement.
-        if start.is_none() && !b.is_ascii_whitespace() && b != b'#' {
+        if b == b'['
+            && crate::lang::cmdline::is_double_bracket_start(src, i)
+            && is_command_position(src, i)
+        {
+            if let Some(skip_end) = crate::lang::cmdline::skip_double_bracket(bytes, i) {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                i = skip_end;
+                end = i;
+                continue;
+            }
+        }
+        // A bash compound command anywhere at command position is kept as
+        // part of the current statement (pipeline/chain stages included).
+        if (b.is_ascii_alphabetic() || b == b'_') && is_command_position(src, i) {
             if let Some(compound_end) = find_compound_end(src, i)? {
-                let mut stmt_end = compound_end;
-                // Include trailing redirections (`fi > out`, `done 2>&1`) up
-                // to the statement separator.
-                let mut j = compound_end;
-                while j < len && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
+                if start.is_none() {
+                    start = Some(i);
                 }
-                let starts_redir = j < len
-                    && (bytes[j] == b'>'
-                        || bytes[j] == b'<'
-                        || (bytes[j] == b'&' && bytes.get(j + 1) == Some(&b'>'))
-                        || (bytes[j].is_ascii_digit() && bytes.get(j + 1) == Some(&b'>')));
-                if starts_redir {
-                    let mut k = compound_end;
-                    let mut q: Option<u8> = None;
-                    let mut esc = false;
-                    let mut d = 0i32;
-                    while k < len {
-                        let c = bytes[k];
-                        if let Some(qq) = q {
-                            if esc {
-                                esc = false;
-                            } else if c == b'\\' && qq != b'\'' {
-                                esc = true;
-                            } else if c == qq {
-                                q = None;
-                            }
-                            k += 1;
-                            continue;
-                        }
-                        match c {
-                            b'\\' => {
-                                k += 2;
-                                continue;
-                            }
-                            b'\'' | b'"' => q = Some(c),
-                            b'(' | b'[' | b'{' => d += 1,
-                            b')' | b']' | b'}' => d -= 1,
-                            b';' | b'\n' if d <= 0 => break,
-                            _ => {}
-                        }
-                        k += 1;
-                    }
-                    stmt_end = k;
-                }
-                let t = src[i..stmt_end].trim();
-                if !t.is_empty() {
-                    out.push(t);
-                }
-                i = stmt_end;
-                end = 0;
+                i = compound_end;
+                end = i;
                 continue;
             }
         }
@@ -452,6 +487,20 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
                 i = (i + 2).min(len);
                 end = i;
             }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                match crate::lang::cmdline::skip_ansi_c_quote(bytes, i) {
+                    Some(endpos) => {
+                        i = endpos;
+                        end = i;
+                    }
+                    None => {
+                        return Err(err("unterminated $'...' string", Span::new(i, len), true));
+                    }
+                }
+            }
             b'\'' | b'"' => {
                 if start.is_none() {
                     start = Some(i);
@@ -464,20 +513,14 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
                 comment = true;
                 i += 1;
             }
-            b'<' if depth <= 0
-                && bytes.get(i + 1) == Some(&b'<')
-                && bytes.get(i + 2) == Some(&b'<') =>
-            {
+            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') => {
                 if start.is_none() {
                     start = Some(i);
                 }
                 i = (i + 3).min(len);
                 end = i;
             }
-            b'<' if depth <= 0
-                && bytes.get(i + 1) == Some(&b'<')
-                && bytes.get(i + 2) != Some(&b'<') =>
-            {
+            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
                 if start.is_none() {
                     start = Some(i);
                 }
@@ -490,7 +533,46 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
                     end = i;
                 }
             }
-            b'{' | b'(' | b'[' => {
+            b'(' => {
+                // Keep a parenthesized group/subshell (and everything inside
+                // it, including case patterns) as part of one statement.
+                if start.is_none() {
+                    start = Some(i);
+                }
+                if let Some(close) = crate::lang::cmdline::find_matching_paren(src, i) {
+                    i = close + 1;
+                    end = i;
+                } else {
+                    return Err(err("unclosed '('", Span::new(i, len), true));
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                if let Some(skip) = crate::lang::cmdline::skip_dollar_paren(bytes, i) {
+                    i = skip;
+                    end = i;
+                } else {
+                    return Err(err(
+                        "unclosed $(...) command substitution",
+                        Span::new(i, len),
+                        true,
+                    ));
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                if let Some(skip) = crate::lang::cmdline::skip_braced_param(bytes, i) {
+                    i = skip;
+                    end = i;
+                } else {
+                    return Err(err("unclosed ${...}", Span::new(i, len), true));
+                }
+            }
+            b'{' | b'[' => {
                 if start.is_none() {
                     start = Some(i);
                 }
@@ -498,7 +580,15 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
                 i += 1;
                 end = i;
             }
-            b'}' | b')' | b']' => {
+            b'}' | b']' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth -= 1;
+                i += 1;
+                end = i;
+            }
+            b')' => {
                 if start.is_none() {
                     start = Some(i);
                 }
@@ -528,8 +618,52 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
                     i += 1;
                 }
             }
-            b'\n' if depth <= 0 => {
-                if !pending.is_empty() {
+            b'\n' => {
+                if !pending.is_empty() && depth > 0 {
+                    // Heredoc body inside an open brace group: consume the
+                    // bodies but keep the statement open for the closing '}'.
+                    let headers = std::mem::take(&mut pending);
+                    let mut cursor = i + 1;
+                    for h in &headers {
+                        let mut found = false;
+                        loop {
+                            if cursor > len {
+                                break;
+                            }
+                            let rest = &src[cursor..];
+                            let (raw_line, next) = match rest.find('\n') {
+                                Some(pos) => (&rest[..pos], cursor + pos + 1),
+                                None => (rest, len),
+                            };
+                            let line = if h.strip_tabs {
+                                raw_line.trim_start_matches('\t')
+                            } else {
+                                raw_line
+                            };
+                            if line == h.delimiter {
+                                cursor = next;
+                                found = true;
+                                break;
+                            }
+                            if next >= len {
+                                cursor = len;
+                                break;
+                            }
+                            cursor = next;
+                        }
+                        if !found {
+                            return Err(err(
+                                format!("unterminated heredoc '{}'", h.delimiter),
+                                Span::new(h.start, len),
+                                true,
+                            ));
+                        }
+                    }
+                    i = cursor;
+                    end = cursor;
+                    continue;
+                }
+                if !pending.is_empty() && depth <= 0 {
                     // Consume heredoc bodies; the statement ends after the
                     // terminator line.
                     let mut cursor = i + 1;
@@ -574,6 +708,15 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
                     i = cursor;
                     continue;
                 }
+                if depth > 0 {
+                    // Newlines inside brace groups / nested blocks do not end
+                    // the statement, and heredoc bodies are already consumed.
+                    if start.is_some() {
+                        end = i + 1;
+                    }
+                    i += 1;
+                    continue;
+                }
                 // Line continuation: a trailing operator keeps the statement
                 // open across the newline.
                 if let Some(s) = start {
@@ -605,7 +748,12 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
             true,
         ));
     }
-    flush!(end);
+    if let Some(s) = start {
+        let t = src[s..end].trim();
+        if !t.is_empty() {
+            out.push(t);
+        }
+    }
     Ok(out)
 }
 // ---------------------------------------------------------------------------
@@ -708,7 +856,18 @@ fn header_has_bash_keyword(src: &str, from: usize, target: &str) -> bool {
                 i += 1;
                 continue;
             }
-            b'{' if depth <= 0 => return false,
+            b'{' if depth <= 0 => {
+                // A brace group used as a condition (`if { cmd; }; then ...`)
+                // is skipped; an rsh block opener (`if cond { ... }`) ends
+                // the header without a bash keyword.
+                if is_command_position(src, i) {
+                    if let Some(close) = crate::lang::parser::find_matching_brace(src, i) {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                return false;
+            }
             b';' | b'\n' if depth <= 0 => {
                 // Header ends here; the keyword may follow after whitespace,
                 // further newlines or comments.
@@ -740,6 +899,13 @@ fn header_has_bash_keyword(src: &str, from: usize, target: &str) -> bool {
         }
         if depth <= 0 && (b.is_ascii_alphabetic() || b == b'_') {
             let (w, j) = word_at(src, i);
+            if is_command_position(src, i) && matches!(w, "if" | "for" | "while" | "until" | "case")
+            {
+                if let Ok(Some(end)) = find_compound_end(src, i) {
+                    i = end;
+                    continue;
+                }
+            }
             if w == target {
                 return true;
             }
@@ -775,7 +941,11 @@ fn is_bash_opener(src: &str, start: usize) -> bool {
 
 /// Consume heredoc bodies starting at `cursor` for `headers`; returns the
 /// position after the last terminator (or `src.len()` when unterminated).
-fn skip_heredoc_bodies(src: &str, mut cursor: usize, headers: &[HeredocHeader]) -> usize {
+pub(crate) fn skip_heredoc_bodies(
+    src: &str,
+    mut cursor: usize,
+    headers: &[HeredocHeader],
+) -> usize {
     let len = src.len();
     for h in headers {
         loop {

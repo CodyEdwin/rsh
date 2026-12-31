@@ -3,7 +3,9 @@
 
 pub mod capture;
 pub mod expand;
+pub mod functions;
 pub mod jobs;
+pub mod subshell;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -66,6 +68,25 @@ pub enum PlannedStage {
         env: Vec<(String, String)>,
     },
     External(PlannedExternal),
+    /// Fork-isolated `( ... )` stage with parent-expanded redirections.
+    Subshell {
+        body: Program,
+        redirs: Vec<PlannedRedir>,
+    },
+    /// Brace group `{ ...; }` stage.
+    Brace {
+        body: Program,
+        redirs: Vec<PlannedRedir>,
+    },
+    /// POSIX compound statement used as a pipeline/chain stage.
+    Compound(Box<Stmt>),
+    /// Bash-style shell function call stage.
+    Function {
+        name: String,
+        args: Vec<String>,
+        redirs: Vec<PlannedRedir>,
+        env: Vec<(String, String)>,
+    },
 }
 
 /// Resolve a command name against PATH and check execute permission.
@@ -247,18 +268,37 @@ fn plan_command_stage(
     // `[[ ... ]]` operands undergo expansion but no word splitting or pathname
     // globbing, so `[[ $x == a* ]]` matches the pattern even if `a*` files exist.
     let double_bracket = words.first().is_some_and(|w| w.raw == "[[");
+    let mut previous_raw = String::new();
     for word in &words {
         if !double_bracket && is_block_word(&word.raw) && word.raw.trim() != "{}" {
             if let Some(value) = parse_block(shell, env, &word.raw, word.span)? {
                 blocks.push(value);
             }
+            previous_raw = word.raw.clone();
             continue;
         }
-        let expanded = if double_bracket {
-            vec![expand_target(shell, env, &word.raw, word.span)?]
+        let mut expanded = if double_bracket {
+            let raw = if previous_raw == "=~"
+                && !word.raw.contains(['\'', '"'])
+                && word.raw.contains('\\')
+            {
+                // In `[[ x =~ a\+b ]]` the backslash is a regex escape, not a
+                // shell quote escape; double it so word expansion preserves it.
+                word.raw.replace('\\', "\\\\")
+            } else {
+                word.raw.clone()
+            };
+            vec![expand_target(shell, env, &raw, word.span)?]
         } else {
             expand_word_to_args(shell, env, &word.raw, word.span)?
         };
+        // Bash treats a completely quoted regex RHS as a literal string.
+        if double_bracket && previous_raw == "=~" && word_is_quoted_literal(&word.raw) {
+            for value in &mut expanded {
+                *value = escape_ere_literal(value);
+            }
+        }
+        previous_raw = word.raw.clone();
         args.extend(expanded);
     }
     if args.is_empty() {
@@ -289,6 +329,14 @@ fn plan_command_stage(
         "env" => args.len() > 1 || !env_overrides.is_empty(),
         _ => false,
     };
+    if !force_external && shell.functions.contains_key(&name) {
+        return Ok(PlannedStage::Function {
+            name,
+            args: args[1..].to_vec(),
+            redirs,
+            env: env_overrides,
+        });
+    }
     if !force_external && !builtin_shadowed_by_args && builtins::is_command_builtin(&name) {
         return Ok(PlannedStage::Builtin {
             name,
@@ -306,6 +354,46 @@ fn plan_command_stage(
         redirs,
         env: env_overrides,
     }))
+}
+
+/// True when the whole raw word is one single- or double-quoted string.
+fn word_is_quoted_literal(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != bytes[bytes.len() - 1] {
+        return false;
+    }
+    match bytes[0] {
+        b'\'' => !raw[1..raw.len() - 1].contains('\''),
+        b'"' => {
+            let mut escape = false;
+            for &b in &bytes[1..bytes.len() - 1] {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Escape POSIX ERE metacharacters so a quoted RHS matches literally.
+fn escape_ere_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() * 2);
+    for ch in value.chars() {
+        if matches!(
+            ch,
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Split `NAME=value...` into the name and raw value text. Only a leading
@@ -336,6 +424,23 @@ fn plan_pipeline(
         match stage {
             Stage::Expr(expr) => planned.push(PlannedStage::Expr(expr.clone())),
             Stage::Command(cmd) => planned.push(plan_command_stage(shell, env, cmd)?),
+            Stage::Subshell { body, redirs, .. } => {
+                let planned_redirs = plan_redirs(shell, env, redirs)?;
+                planned.push(PlannedStage::Subshell {
+                    body: body.clone(),
+                    redirs: planned_redirs,
+                });
+            }
+            Stage::Brace { body, redirs, .. } => {
+                let planned_redirs = plan_redirs(shell, env, redirs)?;
+                planned.push(PlannedStage::Brace {
+                    body: body.clone(),
+                    redirs: planned_redirs,
+                });
+            }
+            Stage::Compound { stmt, .. } => {
+                planned.push(PlannedStage::Compound(stmt.clone()));
+            }
         }
     }
     if planned.is_empty() {
@@ -369,25 +474,84 @@ pub fn execute_command_line(
             continue;
         }
         shell.last_errexit_exempt = false;
-        let planned = match plan_pipeline(shell, env, &item.pipeline) {
+        let mut planned = match plan_pipeline(shell, env, &item.pipeline) {
             Ok(p) => p,
             Err(e) => {
+                shell.cleanup_process_substitutions();
                 report_and_status(shell, e);
                 last_value = Value::Nil;
                 continue;
             }
         };
-        let all_external = planned
-            .iter()
-            .all(|s| matches!(s, PlannedStage::External(_)));
+        // A brace group or compound used alone (not piped/backgrounded) runs
+        // in the current shell so variables, cwd and loop/return state persist.
+        let mut direct_result: Option<Result<Value, RshError>> = None;
+        if !item.background
+            && planned.len() == 1
+            && matches!(
+                planned[0],
+                PlannedStage::Brace { .. }
+                    | PlannedStage::Compound(_)
+                    | PlannedStage::Function { .. }
+            )
+        {
+            let stage = planned.remove(0);
+            direct_result = Some(match stage {
+                PlannedStage::Brace { body, redirs } => {
+                    with_planned_redirected_std(shell, &redirs, |shell| {
+                        match shell.exec_program(&body, env)? {
+                            crate::lang::eval::Flow::Normal(v) => Ok(v),
+                            other => {
+                                shell.deferred_flow = Some(other);
+                                Ok(Value::Nil)
+                            }
+                        }
+                    })
+                }
+                PlannedStage::Compound(stmt) => match shell.exec_stmt(&stmt, env) {
+                    Ok(crate::lang::eval::Flow::Normal(v)) => Ok(v),
+                    Ok(other) => {
+                        shell.deferred_flow = Some(other);
+                        Ok(Value::Nil)
+                    }
+                    Err(e) => Err(e),
+                },
+                PlannedStage::Function {
+                    name,
+                    args,
+                    redirs,
+                    env: overrides,
+                } => with_planned_redirected_std(shell, &redirs, |shell| {
+                    crate::exec::functions::call_shell_function(
+                        shell, env, &name, &args, &overrides,
+                    )?;
+                    Ok(Value::Nil)
+                }),
+                _ => unreachable!("checked above"),
+            });
+            shell.cleanup_process_substitutions();
+        }
+        let all_process = planned.iter().all(|s| {
+            matches!(
+                s,
+                PlannedStage::External(_)
+                    | PlannedStage::Subshell { .. }
+                    | PlannedStage::Brace { .. }
+                    | PlannedStage::Compound(_)
+                    | PlannedStage::Function { .. }
+            )
+        });
         if item.background {
-            if !all_external {
-                eprintln!("rsh: background '&' is only supported for external commands");
+            if !all_process {
+                shell.cleanup_process_substitutions();
+                eprintln!(
+                    "rsh: background '&' is only supported for external commands and subshells"
+                );
                 shell.last_status = 1;
                 last_value = Value::Nil;
                 continue;
             }
-            match run_external_pipeline(shell, planned, true) {
+            match run_external_pipeline(shell, env, planned, true) {
                 Ok(v) => last_value = v,
                 Err(e) => {
                     report_command_error(e);
@@ -395,13 +559,16 @@ pub fn execute_command_line(
                     last_value = Value::Nil;
                 }
             }
+            shell.cleanup_process_substitutions();
             if shell.exit_requested.is_some() {
                 break;
             }
             continue;
         }
-        let result = if all_external {
-            run_external_pipeline(shell, planned, false)
+        let result = if let Some(r) = direct_result {
+            r
+        } else if all_process {
+            run_external_pipeline(shell, env, planned, false)
         } else {
             run_value_pipeline(shell, env, planned)
         };
@@ -427,7 +594,11 @@ pub fn execute_command_line(
         if item.pipeline.negated && shell.exit_requested.is_none() {
             shell.last_status = i32::from(shell.last_status == 0);
         }
-        if shell.exit_requested.is_some() || shell.loop_action.is_some() {
+        shell.cleanup_process_substitutions();
+        if shell.exit_requested.is_some()
+            || shell.loop_action.is_some()
+            || shell.deferred_flow.is_some()
+        {
             break;
         }
     }
@@ -540,13 +711,6 @@ fn display_argv(argv: &[String]) -> String {
         .join(" ")
 }
 
-fn external_display(exts: &[PlannedExternal]) -> String {
-    exts.iter()
-        .map(|e| display_argv(&e.argv))
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
 /// Configure signal dispositions and process group for a child.
 fn configure_child(cmd: &mut Command, pgid: Option<i32>) {
     // SAFETY: the closure runs between fork and exec and only calls
@@ -602,10 +766,10 @@ fn write_redirect(kind: RedirKind, path: &str, content: &str) -> Result<(), RshE
 /// adjacent pipe ends so `2>&1` in the middle of a pipeline duplicates the
 /// pipe exactly like redirections are applied left to right.
 #[derive(Default)]
-struct StageIo {
-    stdin: Option<OwnedFd>,
-    stdout: Option<OwnedFd>,
-    stderr: Option<OwnedFd>,
+pub(crate) struct StageIo {
+    pub(crate) stdin: Option<OwnedFd>,
+    pub(crate) stdout: Option<OwnedFd>,
+    pub(crate) stderr: Option<OwnedFd>,
 }
 
 fn memfd_with_data(data: &str) -> Result<OwnedFd, RshError> {
@@ -764,40 +928,86 @@ fn last_out_redir(redirs: &[PlannedRedir]) -> Option<&PlannedRedir> {
 
 fn run_external_pipeline(
     shell: &mut Shell,
+    env: &EnvRef,
     planned: Vec<PlannedStage>,
     background: bool,
 ) -> Result<Value, RshError> {
-    let exts: Vec<PlannedExternal> = planned
+    enum Proc {
+        Ext(PlannedExternal),
+        Sub {
+            body: Program,
+            redirs: Vec<PlannedRedir>,
+        },
+        Function {
+            name: String,
+            args: Vec<String>,
+            redirs: Vec<PlannedRedir>,
+            env: Vec<(String, String)>,
+        },
+    }
+    let procs: Vec<Proc> = planned
         .into_iter()
         .map(|s| match s {
-            PlannedStage::External(e) => e,
+            PlannedStage::External(e) => Proc::Ext(e),
+            PlannedStage::Subshell { body, redirs } | PlannedStage::Brace { body, redirs } => {
+                Proc::Sub { body, redirs }
+            }
+            PlannedStage::Compound(stmt) => Proc::Sub {
+                body: Program { stmts: vec![*stmt] },
+                redirs: Vec::new(),
+            },
+            PlannedStage::Function {
+                name,
+                args,
+                redirs,
+                env,
+            } => Proc::Function {
+                name,
+                args,
+                redirs,
+                env,
+            },
             _ => unreachable!("checked by caller"),
         })
         .collect();
-    let display = external_display(&exts);
+    let display = procs
+        .iter()
+        .map(|p| match p {
+            Proc::Ext(e) => display_argv(&e.argv),
+            Proc::Sub { .. } => "( ... )".to_string(),
+            Proc::Function { name, args, .. } => {
+                let mut words = vec![name.clone()];
+                words.extend(args.iter().cloned());
+                display_argv(&words)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
     let last_pid_status = 0;
 
     // Fail before spawning anything if a program cannot be executed.
-    for ext in &exts {
-        match &ext.program {
-            ExecResolution::NotFound => {
-                emit_ext_stderr(ext, &command_not_found_text(&ext.name));
-                shell.last_status = 127;
-                return Ok(Value::Nil);
+    for p in &procs {
+        if let Proc::Ext(ext) = p {
+            match &ext.program {
+                ExecResolution::NotFound => {
+                    emit_ext_stderr(ext, &command_not_found_text(&ext.name));
+                    shell.last_status = 127;
+                    return Ok(Value::Nil);
+                }
+                ExecResolution::NotExecutable(path) => {
+                    emit_ext_stderr(
+                        ext,
+                        &format!("rsh: permission denied: {}\n", path.display()),
+                    );
+                    shell.last_status = 126;
+                    return Ok(Value::Nil);
+                }
+                ExecResolution::Found(_) => {}
             }
-            ExecResolution::NotExecutable(path) => {
-                emit_ext_stderr(
-                    ext,
-                    &format!("rsh: permission denied: {}\n", path.display()),
-                );
-                shell.last_status = 126;
-                return Ok(Value::Nil);
-            }
-            ExecResolution::Found(_) => {}
         }
     }
 
-    let n = exts.len();
+    let n = procs.len();
     let mut read_ends: Vec<Option<OwnedFd>> = Vec::with_capacity(n.saturating_sub(1));
     let mut write_ends: Vec<Option<OwnedFd>> = Vec::with_capacity(n.saturating_sub(1));
     for _ in 0..n.saturating_sub(1) {
@@ -812,14 +1022,19 @@ fn run_external_pipeline(
     // Open all redirections up front so errors don't leave half a pipeline.
     // Pipe ends are folded in as the default fds so `2>&1` duplicates them.
     let mut ios: Vec<StageIo> = Vec::with_capacity(n);
-    for (i, ext) in exts.iter().enumerate() {
+    for (i, proc) in procs.iter().enumerate() {
         let default_in = if i > 0 { read_ends[i - 1].take() } else { None };
         let default_out = if i + 1 < n {
             write_ends[i].take()
         } else {
             None
         };
-        match build_stage_io(&ext.redirs, default_in, default_out) {
+        let redirs = match proc {
+            Proc::Ext(ext) => &ext.redirs,
+            Proc::Sub { redirs, .. } => redirs,
+            Proc::Function { redirs, .. } => redirs,
+        };
+        match build_stage_io(redirs, default_in, default_out) {
             Ok(io) => ios.push(io),
             Err(e) => {
                 report_command_error(e);
@@ -835,60 +1050,91 @@ fn run_external_pipeline(
     let mut pid_failure: Option<i32> = None;
     let mut failed_spawn: Option<String> = None;
 
-    for (i, ext) in exts.iter().enumerate() {
-        let ExecResolution::Found(program) = &ext.program else {
-            unreachable!("checked above");
-        };
-        let mut cmd = Command::new(program);
-        cmd.arg0(&ext.name);
-        if ext.argv.len() > 1 {
-            cmd.args(&ext.argv[1..]);
-        }
-        for (k, v) in &ext.env {
-            cmd.env(k, v);
-        }
-
-        if let Some(fd) = ios[i].stdin.take() {
-            cmd.stdin(Stdio::from(fd));
-        }
-        if let Some(fd) = ios[i].stdout.take() {
-            cmd.stdout(Stdio::from(fd));
-        }
-        if let Some(fd) = ios[i].stderr.take() {
-            cmd.stderr(Stdio::from(fd));
-        }
-
+    for (i, proc) in procs.iter().enumerate() {
         let child_pgid = if job_control {
             if i == 0 { Some(0) } else { Some(pids[0]) }
         } else {
             None
         };
-        configure_child(&mut cmd, child_pgid);
-
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id() as i32;
-                if job_control {
-                    let pgid = if i == 0 { pid } else { pids[0] };
-                    // Parent-side setpgid closes the race with the child.
-                    // SAFETY: plain libc call; failure means the child already
-                    // set the group or exited, which the wait path handles.
-                    unsafe {
-                        let _ = libc::setpgid(pid, pgid);
+        match proc {
+            Proc::Ext(ext) => {
+                let ExecResolution::Found(program) = &ext.program else {
+                    unreachable!("checked above");
+                };
+                let mut cmd = Command::new(program);
+                cmd.arg0(&ext.name);
+                if ext.argv.len() > 1 {
+                    cmd.args(&ext.argv[1..]);
+                }
+                for (k, v) in &ext.env {
+                    cmd.env(k, v);
+                }
+                if let Some(fd) = ios[i].stdin.take() {
+                    cmd.stdin(Stdio::from(fd));
+                }
+                if let Some(fd) = ios[i].stdout.take() {
+                    cmd.stdout(Stdio::from(fd));
+                }
+                if let Some(fd) = ios[i].stderr.take() {
+                    cmd.stderr(Stdio::from(fd));
+                }
+                configure_child(&mut cmd, child_pgid);
+                match cmd.spawn() {
+                    Ok(child) => {
+                        let pid = child.id() as i32;
+                        if job_control {
+                            let pgid = if i == 0 { pid } else { pids[0] };
+                            // SAFETY: parent-side setpgid closes the race.
+                            unsafe {
+                                let _ = libc::setpgid(pid, pgid);
+                            }
+                        }
+                        pids.push(pid);
+                        children.push(child);
+                    }
+                    Err(e) => {
+                        let status = if e.kind() == std::io::ErrorKind::NotFound {
+                            127
+                        } else {
+                            126
+                        };
+                        failed_spawn = Some(format!("{}: {e}", ext.name));
+                        pid_failure = Some(status);
+                        break;
                     }
                 }
-                pids.push(pid);
-                children.push(child);
             }
-            Err(e) => {
-                let status = if e.kind() == std::io::ErrorKind::NotFound {
-                    127
-                } else {
-                    126
+            Proc::Sub { body, .. } => {
+                let io = std::mem::take(&mut ios[i]);
+                match crate::exec::subshell::spawn_subshell(shell, env, body, io, child_pgid) {
+                    Ok(pid) => pids.push(pid),
+                    Err(e) => {
+                        failed_spawn = Some(e.message);
+                        pid_failure = Some(1);
+                        break;
+                    }
+                }
+            }
+            Proc::Function {
+                name,
+                args,
+                env: env_overrides,
+                ..
+            } => {
+                let io = std::mem::take(&mut ios[i]);
+                let task = crate::exec::subshell::ChildTask::Function {
+                    name,
+                    args,
+                    env_overrides,
                 };
-                failed_spawn = Some(format!("{}: {e}", ext.name));
-                pid_failure = Some(status);
-                break;
+                match crate::exec::subshell::spawn_task(shell, env, task, io, child_pgid) {
+                    Ok(pid) => pids.push(pid),
+                    Err(e) => {
+                        failed_spawn = Some(e.message);
+                        pid_failure = Some(1);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -904,6 +1150,10 @@ fn run_external_pipeline(
             let _ = child.kill();
         }
         for pid in &pids {
+            // SAFETY: kill any forked subshell still running before reaping.
+            unsafe {
+                libc::kill(*pid, libc::SIGKILL);
+            }
             let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(*pid), None);
         }
         if let Some(msg) = failed_spawn {
@@ -921,9 +1171,6 @@ fn run_external_pipeline(
     let last_pid = *pids.last().unwrap_or(&last_pid_status);
 
     if background {
-        // Without job control the children stay in the shell's process group;
-        // record no pgid (0) so `bg`/`fg` only signal the individual pids
-        // instead of calling killpg with a pid that is not a group id.
         let job_pgid = if job_control { pids[0] } else { 0 };
         let id = shell
             .jobs
@@ -1091,6 +1338,7 @@ fn run_value_pipeline(
                 };
                 let mut captured_text = shell.output_capture.take().unwrap_or_default();
                 shell.output_capture = previous_capture;
+                let builtin_status = shell.last_status;
                 for (k, old) in saved_bindings {
                     let mut scope = shell.env.borrow_mut();
                     match old {
@@ -1129,6 +1377,11 @@ fn run_value_pipeline(
                     }
                 };
 
+                let redirected_status = if preserves_status(&name) {
+                    builtin_status
+                } else {
+                    0
+                };
                 if let Some(r) = out_redir {
                     match r.kind {
                         RedirKind::FdDup(_) => {
@@ -1138,7 +1391,7 @@ fn run_value_pipeline(
                             if r.target == "2" {
                                 eprint!("{captured_text}");
                                 input = Some(Value::Nil);
-                                last_status = 0;
+                                last_status = redirected_status;
                             } else if !captured_text.is_empty() {
                                 if is_last {
                                     shell.emit(&captured_text);
@@ -1151,10 +1404,10 @@ fn run_value_pipeline(
                                             .collect(),
                                     ));
                                 }
-                                last_status = 0;
+                                last_status = redirected_status;
                             } else {
                                 input = Some(value);
-                                last_status = 0;
+                                last_status = redirected_status;
                             }
                         }
                         kind => {
@@ -1165,7 +1418,7 @@ fn run_value_pipeline(
                             }
                             write_redirect(kind, &r.target, &content)?;
                             input = Some(Value::Nil);
-                            last_status = 0;
+                            last_status = redirected_status;
                         }
                     }
                 } else if !captured_text.is_empty() {
@@ -1194,6 +1447,49 @@ fn run_value_pipeline(
                     };
                 }
                 stage_statuses.push(last_status);
+                if shell.exit_requested.is_some() {
+                    break;
+                }
+            }
+            PlannedStage::Subshell { body, redirs } | PlannedStage::Brace { body, redirs } => {
+                let (status, value) =
+                    run_captured_subshell(shell, env, &body, &redirs, input.as_ref())?;
+                last_status = status;
+                stage_statuses.push(last_status);
+                input = Some(value);
+                if shell.exit_requested.is_some() {
+                    break;
+                }
+            }
+            PlannedStage::Compound(stmt) => {
+                let body = Program { stmts: vec![*stmt] };
+                let (status, value) =
+                    run_captured_subshell(shell, env, &body, &[], input.as_ref())?;
+                last_status = status;
+                stage_statuses.push(last_status);
+                input = Some(value);
+                if shell.exit_requested.is_some() {
+                    break;
+                }
+            }
+            PlannedStage::Function {
+                name,
+                args,
+                redirs,
+                env: env_overrides,
+            } => {
+                let (status, value) =
+                    run_captured_child(shell, env, &redirs, input.as_ref(), |shell, env, io| {
+                        let task = crate::exec::subshell::ChildTask::Function {
+                            name: &name,
+                            args: &args,
+                            env_overrides: &env_overrides,
+                        };
+                        crate::exec::subshell::spawn_task(shell, env, task, io, None)
+                    })?;
+                last_status = status;
+                stage_statuses.push(last_status);
+                input = Some(value);
                 if shell.exit_requested.is_some() {
                     break;
                 }
@@ -1246,7 +1542,118 @@ fn preserves_status(name: &str) -> bool {
             | "source"
             | "."
             | "shift"
+            | "local"
+            | "return"
     )
+}
+
+fn memfd_file(data: &str) -> Result<File, RshError> {
+    let name = std::ffi::CString::new("rsh-buffer").expect("static name");
+    // SAFETY: plain libc call with a valid C string.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(RshError::new(format!(
+            "cannot create buffer: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: memfd_create returned a fresh owned descriptor.
+    let mut file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    file.write_all(data.as_bytes())
+        .map_err(|e| RshError::new(format!("buffer: {e}")))?;
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| RshError::new(format!("buffer: {e}")))?;
+    Ok(file)
+}
+
+/// Run a subshell stage inside a mixed value pipeline, capturing its stdout
+/// and feeding it pipeline input through memory fds.
+fn run_captured_subshell(
+    shell: &mut Shell,
+    env: &EnvRef,
+    body: &Program,
+    redirs: &[PlannedRedir],
+    input: Option<&Value>,
+) -> Result<(i32, Value), RshError> {
+    run_captured_child(shell, env, redirs, input, |shell, env, io| {
+        crate::exec::subshell::spawn_subshell(shell, env, body, io, None)
+    })
+}
+
+fn run_captured_child<F>(
+    shell: &mut Shell,
+    env: &EnvRef,
+    redirs: &[PlannedRedir],
+    input: Option<&Value>,
+    spawn: F,
+) -> Result<(i32, Value), RshError>
+where
+    F: FnOnce(&mut Shell, &EnvRef, StageIo) -> Result<i32, RshError>,
+{
+    let explicit_out = redirs.iter().any(|r| {
+        matches!(
+            r.kind,
+            RedirKind::Write
+                | RedirKind::Append
+                | RedirKind::WriteBoth
+                | RedirKind::AppendBoth
+                | RedirKind::FdDup(1)
+        )
+    });
+    let capture = if explicit_out {
+        None
+    } else {
+        Some(memfd_file("")?)
+    };
+    let capture_write: Option<OwnedFd> = match &capture {
+        Some(file) => Some(
+            file.try_clone()
+                .map_err(|e| RshError::new(e.to_string()))?
+                .into(),
+        ),
+        None => None,
+    };
+    let input_fd: Option<OwnedFd> = match input {
+        Some(value) => Some(memfd_with_data(&input_to_stdin(value))?),
+        None => None,
+    };
+    let io = build_stage_io(redirs, input_fd, capture_write)?;
+    let pid = spawn(shell, env, io)?;
+    let mut code = 0i32;
+    loop {
+        match nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None) {
+            Ok(nix::sys::wait::WaitStatus::Exited(_, c)) => {
+                code = c;
+                break;
+            }
+            Ok(nix::sys::wait::WaitStatus::Signaled(_, sig, _)) => {
+                code = 128 + sig as i32;
+                break;
+            }
+            Ok(_) => continue,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+    }
+    let value = match capture {
+        Some(mut file) => {
+            use std::io::{Read, Seek, SeekFrom};
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| RshError::new(format!("subshell capture: {e}")))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|e| RshError::new(format!("subshell capture: {e}")))?;
+            let text = String::from_utf8_lossy(&bytes);
+            if text.is_empty() {
+                Value::Nil
+            } else {
+                Value::list(text.lines().map(|l| Value::Str(l.to_string())).collect())
+            }
+        }
+        None => Value::Nil,
+    };
+    Ok((code, value))
 }
 
 fn input_to_stdin(value: &Value) -> String {
@@ -1299,7 +1706,16 @@ pub fn with_redirected_std<T>(
     f: impl FnOnce(&mut Shell) -> Result<T, RshError>,
 ) -> Result<T, RshError> {
     let planned = plan_redirs(shell, env, redirs)?;
-    let io = build_stage_io(&planned, None, None)?;
+    with_planned_redirected_std(shell, &planned, f)
+}
+
+/// Like `with_redirected_std`, but takes already-expanded redirections.
+fn with_planned_redirected_std<T>(
+    shell: &mut Shell,
+    planned: &[PlannedRedir],
+    f: impl FnOnce(&mut Shell) -> Result<T, RshError>,
+) -> Result<T, RshError> {
+    let io = build_stage_io(planned, None, None)?;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     let guard = StdRestore {

@@ -14,8 +14,9 @@ USAGE:
 
 OPTIONS:
     -c, --command <CODE>   Evaluate CODE and exit
+    -n, --noexec           Parse and check syntax only; do not execute
     -i, --interactive      Force interactive mode
-    -l, --login            Accepted for login-shell compatibility
+    -l, --login            Login shell (loads ~/.rsh_profile / ~/.rsh_logout)
         --version          Print version and exit
     -h, --help             Print this help and exit
 
@@ -24,8 +25,15 @@ terminal, and starts the interactive shell (reichsh) when it is.
 
 EXAMPLES:
     rsh -c 'print(\"hello\")'
+    rsh -n -c 'if true; then echo ok; fi'   # syntax check only
+    rsh -n script.rsh
     rsh script.rsh
     rsh                          # interactive
+
+New in 1.5: fork-isolated subshells ( ... ), brace groups { ...; }, compound
+pipelines, bash-style functions with local/return, process substitution
+<(...)/>(...), [[ str =~ regex ]] with BASH_REMATCH, and rsh-native startup
+files (~/.rshrc, ~/.rsh_env, ~/.rsh_aliases, ~/.rsh_functions, ~/.rsh_profile).
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,11 +55,19 @@ pub fn parse_args(args: &[String]) -> Mode {
 /// Parse arguments and report whether login-shell startup was requested with
 /// `-l`/`--login` or a combined flag such as `-lc`.
 fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
+    let (mode, login, _) = parse_args_with_flags(args);
+    (mode, login)
+}
+
+/// Parse arguments into `(mode, login, noexec)`. `-n`/`--noexec` validates
+/// syntax without executing; combined forms like `-nc` are accepted.
+fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
     let mut command: Option<String> = None;
     let mut script: Option<PathBuf> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut force_interactive = false;
     let mut login = false;
+    let mut noexec = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
@@ -63,22 +79,27 @@ fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
         match arg.as_str() {
             "-c" | "--command" => {
                 let Some(code) = args.get(i + 1) else {
-                    return (Mode::Error(format!("{arg} needs a command string")), login);
+                    return (
+                        Mode::Error(format!("{arg} needs a command string")),
+                        login,
+                        noexec,
+                    );
                 };
                 command = Some(code.clone());
                 i += 2;
             }
-            "--version" | "-V" => return (Mode::Version, login),
-            "--help" | "-h" => return (Mode::Help, login),
+            "--version" | "-V" => return (Mode::Version, login, noexec),
+            "--help" | "-h" => return (Mode::Help, login, noexec),
             "-i" | "--interactive" => {
                 force_interactive = true;
                 i += 1;
             }
             "-l" | "--login" => {
-                // Login-shell invocation (also seen as argv[0] "-rsh"). rsh
-                // already loads its rc files for interactive shells, so this
-                // flag is accepted as a no-op.
                 login = true;
+                i += 1;
+            }
+            "-n" | "--noexec" => {
+                noexec = true;
                 i += 1;
             }
             other if other.starts_with('-') && other.len() > 2 && !other.starts_with("--") => {
@@ -90,12 +111,21 @@ fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
                     match bytes[j] {
                         b'l' => login = true,
                         b'i' => force_interactive = true,
+                        b'n' => noexec = true,
                         b'c' => {
                             if j + 1 != bytes.len() {
-                                return (Mode::Error(format!("unknown option: {other}")), login);
+                                return (
+                                    Mode::Error(format!("unknown option: {other}")),
+                                    login,
+                                    noexec,
+                                );
                             }
                             let Some(code) = args.get(i + 1) else {
-                                return (Mode::Error("-c needs a command string".into()), login);
+                                return (
+                                    Mode::Error("-c needs a command string".into()),
+                                    login,
+                                    noexec,
+                                );
                             };
                             command = Some(code.clone());
                             with_command = true;
@@ -105,6 +135,7 @@ fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
                             return (
                                 Mode::Error(format!("unknown option: -{}", ch as char)),
                                 login,
+                                noexec,
                             );
                         }
                     }
@@ -124,13 +155,21 @@ fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
                 i += 1;
             }
             other if other.starts_with('-') && other != "-" => {
-                return (Mode::Error(format!("unknown option: {other}")), login);
+                return (
+                    Mode::Error(format!("unknown option: {other}")),
+                    login,
+                    noexec,
+                );
             }
             other => {
                 if script.is_none() {
                     script = Some(PathBuf::from(other));
                 } else {
-                    return (Mode::Error(format!("unexpected argument: {other}")), login);
+                    return (
+                        Mode::Error(format!("unexpected argument: {other}")),
+                        login,
+                        noexec,
+                    );
                 }
                 i += 1;
             }
@@ -150,7 +189,7 @@ fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
     } else {
         Mode::Stdin
     };
-    (mode, login)
+    (mode, login, noexec)
 }
 
 /// Entry point used by `main` when argv[0] is not needed.
@@ -161,7 +200,7 @@ pub fn run(args: &[String]) -> i32 {
 /// Entry point used by `main`. `argv[0]` is inspected for the leading `-` that
 /// login(1)/sshd/su use to mark a login shell, in addition to `-l`/`--login`.
 pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
-    let (mode, flag_login) = parse_args_with_login(args);
+    let (mode, flag_login, noexec) = parse_args_with_flags(args);
     let argv0_login = argv0
         .rsplit('/')
         .next()
@@ -173,8 +212,46 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
     // ~/.bashrc after switching the login shell. Non-interactive `-c`/scripts
     // are untouched and stay fast.
     let interactive = matches!(&mode, Mode::Interactive);
-    if (login || interactive) && !matches!(&mode, Mode::Version | Mode::Help | Mode::Error(_)) {
+    if (login || interactive)
+        && !noexec
+        && !matches!(&mode, Mode::Version | Mode::Help | Mode::Error(_))
+    {
         crate::login::import_profile_environment();
+    }
+    if noexec {
+        return match mode {
+            Mode::Version => {
+                println!("rsh {} ({})", crate::VERSION, crate::INTERACTIVE_NAME);
+                0
+            }
+            Mode::Help => {
+                print!("{HELP}");
+                0
+            }
+            Mode::Error(msg) => {
+                eprintln!("rsh: {msg}");
+                eprintln!("Try 'rsh --help' for more information.");
+                2
+            }
+            Mode::Command(code) => syntax_check(&code, None),
+            Mode::Script { path, .. } => match std::fs::read_to_string(&path) {
+                Ok(code) => syntax_check(&code, Some(&path)),
+                Err(e) => {
+                    eprintln!("rsh: {}: {e}", path.display());
+                    127
+                }
+            },
+            Mode::Stdin | Mode::Interactive => {
+                let mut input = String::new();
+                match std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
+                    Ok(_) => syntax_check(&input, None),
+                    Err(e) => {
+                        eprintln!("rsh: stdin: {e}");
+                        1
+                    }
+                }
+            }
+        };
     }
     match mode {
         Mode::Version => {
@@ -211,7 +288,7 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
                 }
             }
         }
-        Mode::Interactive => match crate::ui::run_interactive() {
+        Mode::Interactive => match crate::ui::run_interactive(login) {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("rsh: {e}");
@@ -219,6 +296,122 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
             }
         },
     }
+}
+
+/// Validate source without executing it (`rsh -n`). Returns 0 on success,
+/// 2 on a syntax error (bash-compatible status).
+fn syntax_check(code: &str, path: Option<&std::path::Path>) -> i32 {
+    let report = |msg: &str| match path {
+        Some(path) => eprintln!("rsh: {}: {msg}", path.display()),
+        None => eprintln!("rsh: {msg}"),
+    };
+    let program = match crate::lang::parser::parse_program(code) {
+        Ok(program) => program,
+        Err(e) => {
+            report(&format!("{} (at byte {})", e.message, e.span.start));
+            return 2;
+        }
+    };
+    if let Err(msg) = validate_program_regexes(&program) {
+        report(&msg);
+        return 2;
+    }
+    0
+}
+
+/// Validate constant regex patterns in `[[ ... =~ ... ]]` during `rsh -n`,
+/// matching bash's syntax-check behavior for invalid literals. Dynamic RHS
+/// values (containing `$` or backticks) are left to runtime.
+fn validate_program_regexes(program: &crate::lang::ast::Program) -> Result<(), String> {
+    for stmt in &program.stmts {
+        validate_stmt_regexes(stmt)?;
+    }
+    Ok(())
+}
+
+fn validate_stmt_regexes(stmt: &crate::lang::ast::Stmt) -> Result<(), String> {
+    use crate::lang::ast::Stmt;
+    match stmt {
+        Stmt::ShellFn { body, .. } | Stmt::Fn { body, .. } => validate_program_regexes(body)?,
+        Stmt::If {
+            branches,
+            else_body,
+            ..
+        } => {
+            for (_, body) in branches {
+                validate_program_regexes(body)?;
+            }
+            if let Some(body) = else_body {
+                validate_program_regexes(body)?;
+            }
+        }
+        Stmt::For { body, .. } | Stmt::While { body, .. } => validate_program_regexes(body)?,
+        Stmt::PosixIf {
+            branches,
+            else_body,
+            ..
+        } => {
+            for (cond, body) in branches {
+                validate_program_regexes(cond)?;
+                validate_program_regexes(body)?;
+            }
+            if let Some(body) = else_body {
+                validate_program_regexes(body)?;
+            }
+        }
+        Stmt::PosixFor { body, .. } => validate_program_regexes(body)?,
+        Stmt::PosixWhile { cond, body, .. } => {
+            validate_program_regexes(cond)?;
+            validate_program_regexes(body)?;
+        }
+        Stmt::Redirected { inner, .. } => validate_stmt_regexes(inner)?,
+        Stmt::Case { arms, .. } => {
+            for arm in arms {
+                validate_program_regexes(&arm.body)?;
+            }
+        }
+        Stmt::Command(line) => {
+            for item in &line.items {
+                for stage in &item.pipeline.stages {
+                    validate_stage_regexes(stage)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_stage_regexes(stage: &crate::lang::ast::Stage) -> Result<(), String> {
+    use crate::lang::ast::Stage;
+    match stage {
+        Stage::Subshell { body, .. } | Stage::Brace { body, .. } => {
+            validate_program_regexes(body)?;
+        }
+        Stage::Compound { stmt, .. } => validate_stmt_regexes(stmt)?,
+        Stage::Command(cmd) => validate_command_regexes(cmd)?,
+        Stage::Expr(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_command_regexes(cmd: &crate::lang::ast::CommandStage) -> Result<(), String> {
+    if cmd.words.first().map(|w| w.raw.as_str()) != Some("[[") {
+        return Ok(());
+    }
+    for pair in cmd.words.windows(2) {
+        if pair[0].raw != "=~" {
+            continue;
+        }
+        let raw = pair[1].raw.as_str();
+        // Quoted RHS is escaped to a literal string at runtime; dynamic RHS
+        // can only be validated when evaluated.
+        if raw.contains('$') || raw.contains('`') || raw.contains('\'') || raw.contains('"') {
+            continue;
+        }
+        crate::lang::regex::find(raw, "").map_err(|e| format!("regex: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Run source non-interactively and return the process exit status. In
