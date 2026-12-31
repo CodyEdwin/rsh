@@ -25,6 +25,7 @@ jobs:
       - name: Compatibility matrices
         run: |
           cargo build
+          export PATH="$PWD/target/debug:$PATH"
           tests/compat/run.sh
       - name: Differential and malformed-input harness
         run: bash tests/compat/diffcheck.sh
