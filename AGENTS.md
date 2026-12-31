@@ -41,6 +41,9 @@ execution backend for ordinary commands.
   behaviour goes in `tests/cli.rs`; PTY/editor/job-control behaviour in
   `tests/interactive.rs` using `tests/common/mod.rs`. Performance budgets live
   in ignored tests in `tests/perf.rs` and are run by `scripts/bench.sh`.
+  Broad bash/POSIX compatibility matrices live in `tests/compat/` (bash test
+  harnesses invoked explicitly by `tests/compat/run.sh`; rsh never invokes bash
+  to run user commands).
 - **Install layout must keep working:** `install.sh` (with `PREFIX` and
   `DESTDIR`), `PKGBUILD` and `README.md` must agree on binary name, symlink,
   version and dependency list.

@@ -115,6 +115,73 @@ fn check_executable(path: PathBuf) -> ExecResolution {
     }
 }
 
+/// Expand and validate redirections (shared by simple commands and compound
+/// commands such as `for ...; done > file`).
+pub fn plan_redirs(
+    shell: &mut Shell,
+    env: &EnvRef,
+    cmd_redirs: &[Redir],
+) -> Result<Vec<PlannedRedir>, RshError> {
+    let mut redirs = Vec::with_capacity(cmd_redirs.len());
+    for redir in cmd_redirs {
+        match redir.kind {
+            RedirKind::Heredoc => {
+                let (body, quoted) = redir
+                    .heredoc
+                    .as_ref()
+                    .map(|h| (h.text.as_str(), h.quoted))
+                    .unwrap_or(("", true));
+                let text = if quoted {
+                    body.to_string()
+                } else {
+                    expand::expand_heredoc(shell, env, body, redir.span)?
+                };
+                redirs.push(PlannedRedir {
+                    kind: redir.kind,
+                    target: String::new(),
+                    data: Some(text),
+                });
+            }
+            RedirKind::HereString => {
+                let word = expand_target(shell, env, &redir.target.raw, redir.target.span)?;
+                redirs.push(PlannedRedir {
+                    kind: redir.kind,
+                    target: String::new(),
+                    data: Some(format!("{word}\n")),
+                });
+            }
+            RedirKind::FdDup(_) => {
+                let fd = expand_target(shell, env, &redir.target.raw, redir.target.span)?;
+                if fd.is_empty() || !fd.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(RshError::new(format!(
+                        "invalid file descriptor '{fd}' in redirection"
+                    )));
+                }
+                let numeric: u8 = fd.parse().unwrap_or(u8::MAX);
+                if numeric > 2 {
+                    return Err(RshError::new(format!(
+                        "redirection to fd {numeric} is not supported (only 0, 1, 2)"
+                    )));
+                }
+                redirs.push(PlannedRedir {
+                    kind: redir.kind,
+                    target: fd,
+                    data: None,
+                });
+            }
+            _ => {
+                let target = expand_target(shell, env, &redir.target.raw, redir.target.span)?;
+                redirs.push(PlannedRedir {
+                    kind: redir.kind,
+                    target,
+                    data: None,
+                });
+            }
+        }
+    }
+    Ok(redirs)
+}
+
 fn plan_command_stage(
     shell: &mut Shell,
     env: &EnvRef,
@@ -177,71 +244,40 @@ fn plan_command_stage(
 
     let mut args: Vec<String> = Vec::new();
     let mut blocks: Vec<Value> = Vec::new();
+    // `[[ ... ]]` operands undergo expansion but no word splitting or pathname
+    // globbing, so `[[ $x == a* ]]` matches the pattern even if `a*` files exist.
+    let double_bracket = words.first().is_some_and(|w| w.raw == "[[");
     for word in &words {
-        if is_block_word(&word.raw) && word.raw.trim() != "{}" {
+        if !double_bracket && is_block_word(&word.raw) && word.raw.trim() != "{}" {
             if let Some(value) = parse_block(shell, env, &word.raw, word.span)? {
                 blocks.push(value);
             }
             continue;
         }
-        let expanded = expand_word_to_args(shell, env, &word.raw, word.span)?;
+        let expanded = if double_bracket {
+            vec![expand_target(shell, env, &word.raw, word.span)?]
+        } else {
+            expand_word_to_args(shell, env, &word.raw, word.span)?
+        };
         args.extend(expanded);
     }
     if args.is_empty() {
         return Err(RshError::new("empty command"));
     }
 
-    let mut redirs = Vec::with_capacity(cmd.redirs.len());
-    for redir in &cmd.redirs {
-        match redir.kind {
-            RedirKind::Heredoc => {
-                let (body, quoted) = redir
-                    .heredoc
-                    .as_ref()
-                    .map(|h| (h.text.as_str(), h.quoted))
-                    .unwrap_or(("", true));
-                let text = if quoted {
-                    body.to_string()
-                } else {
-                    expand::expand_heredoc(shell, env, body, redir.span)?
-                };
-                redirs.push(PlannedRedir {
-                    kind: redir.kind,
-                    target: String::new(),
-                    data: Some(text),
-                });
-            }
-            RedirKind::HereString => {
-                let word = expand_target(shell, env, &redir.target.raw, redir.target.span)?;
-                redirs.push(PlannedRedir {
-                    kind: redir.kind,
-                    target: String::new(),
-                    data: Some(format!("{word}\n")),
-                });
-            }
-            RedirKind::FdDup(_) => {
-                let fd = expand_target(shell, env, &redir.target.raw, redir.target.span)?;
-                if fd.is_empty() || !fd.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(RshError::new(format!(
-                        "invalid file descriptor '{fd}' in redirection"
-                    )));
-                }
-                redirs.push(PlannedRedir {
-                    kind: redir.kind,
-                    target: fd,
-                    data: None,
-                });
-            }
-            _ => {
-                let target = expand_target(shell, env, &redir.target.raw, redir.target.span)?;
-                redirs.push(PlannedRedir {
-                    kind: redir.kind,
-                    target,
-                    data: None,
-                });
-            }
+    let redirs = plan_redirs(shell, env, &cmd.redirs)?;
+
+    // Effective environment for this command: prefix assignments inherited
+    // from an enclosing builtin (`FOO=bar eval '...'`) plus this command's own.
+    let mut effective_env = shell.prefix_env.clone();
+    for (k, v) in env_overrides {
+        if let Some(slot) = effective_env.iter_mut().find(|(name, _)| *name == k) {
+            slot.1 = v;
+        } else {
+            effective_env.push((k, v));
         }
     }
+    let env_overrides = effective_env;
 
     let name = args[0].clone();
     // `sort` and `env` double as common external programs. With command-line
@@ -387,7 +423,11 @@ pub fn execute_command_line(
                 last_value = Value::Nil;
             }
         }
-        if shell.exit_requested.is_some() {
+        // `! cmd`: invert the pipeline's exit status (bash semantics).
+        if item.pipeline.negated && shell.exit_requested.is_none() {
+            shell.last_status = i32::from(shell.last_status == 0);
+        }
+        if shell.exit_requested.is_some() || shell.loop_action.is_some() {
             break;
         }
     }
@@ -398,12 +438,12 @@ fn report_command_error(e: impl std::fmt::Display) {
     eprintln!("rsh: {e}");
 }
 
-/// Print "command not found" plus an actionable hint for well-known bash
-/// builtins and keywords that rsh does not implement.
-pub fn command_not_found(name: &str) {
-    eprintln!("rsh: command not found: {name}");
+/// Format the "command not found" diagnostic (plus an actionable hint for
+/// bash-only builtins).
+pub fn command_not_found_text(name: &str) -> String {
+    let mut text = format!("rsh: command not found: {name}\n");
     let hint = match name {
-        "declare" | "typeset" | "local" | "readonly" | "shift" | "shopt" | "let" | "mapfile"
+        "declare" | "typeset" | "local" | "readonly" | "shopt" | "let" | "mapfile"
         | "readarray" | "pushd" | "popd" | "dirs" | "caller" | "enable" | "complete"
         | "compgen" | "coproc" | "builtin" | "hash" | "umask" | "ulimit" | "suspend" | "logout"
         | "time" => Some(format!(
@@ -412,7 +452,63 @@ pub fn command_not_found(name: &str) {
         _ => None,
     };
     if let Some(hint) = hint {
-        eprintln!("rsh: hint: {hint}");
+        text.push_str(&format!("rsh: hint: {hint}\n"));
+    }
+    text
+}
+
+/// Print "command not found" plus an actionable hint for well-known bash
+/// builtins and keywords that rsh does not implement.
+pub fn command_not_found(name: &str) {
+    eprint!("{}", command_not_found_text(name));
+}
+
+/// Honor a command's stderr redirections when the shell itself reports a
+/// spawn-time diagnostic (command not found / permission denied).
+fn emit_ext_stderr(ext: &PlannedExternal, text: &str) {
+    let mut file_target: Option<(String, bool)> = None;
+    let mut to_stdout = false;
+    for r in &ext.redirs {
+        match r.kind {
+            RedirKind::StderrWrite => {
+                file_target = Some((r.target.clone(), false));
+                to_stdout = false;
+            }
+            RedirKind::StderrAppend => {
+                file_target = Some((r.target.clone(), true));
+                to_stdout = false;
+            }
+            RedirKind::WriteBoth => {
+                file_target = Some((r.target.clone(), false));
+                to_stdout = false;
+            }
+            RedirKind::AppendBoth => {
+                file_target = Some((r.target.clone(), true));
+                to_stdout = false;
+            }
+            RedirKind::FdDup(2) => match r.target.as_str() {
+                "1" => {
+                    file_target = None;
+                    to_stdout = true;
+                }
+                "2" => {
+                    file_target = None;
+                    to_stdout = false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if let Some((path, append)) = file_target {
+        if let Ok(mut f) = open_write_redir(&path, append) {
+            let _ = f.write_all(text.as_bytes());
+        }
+    } else if to_stdout {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    } else {
+        eprint!("{text}");
     }
 }
 
@@ -685,12 +781,15 @@ fn run_external_pipeline(
     for ext in &exts {
         match &ext.program {
             ExecResolution::NotFound => {
-                command_not_found(&ext.name);
+                emit_ext_stderr(ext, &command_not_found_text(&ext.name));
                 shell.last_status = 127;
                 return Ok(Value::Nil);
             }
             ExecResolution::NotExecutable(path) => {
-                eprintln!("rsh: permission denied: {}", path.display());
+                emit_ext_stderr(
+                    ext,
+                    &format!("rsh: permission denied: {}\n", path.display()),
+                );
                 shell.last_status = 126;
                 return Ok(Value::Nil);
             }
@@ -829,6 +928,7 @@ fn run_external_pipeline(
         let id = shell
             .jobs
             .add(job_pgid, pids.clone(), display.clone(), JobState::Running);
+        shell.last_bg_pid = Some(pids[0]);
         if shell.interactive {
             shell.emit(&format!("[{id}] {}\n", pids[0]));
         }
@@ -934,6 +1034,27 @@ fn run_value_pipeline(
                 }
 
                 let out_redir = last_out_redir(&redirs).cloned();
+                // Where do builtin diagnostics (eprintln!) go? Honor `2>`,
+                // `2>>`, `2>&1` and combined redirects at the fd level.
+                let mut err_route = BuiltinErrRoute::Inherit;
+                for r in &redirs {
+                    match r.kind {
+                        RedirKind::StderrWrite | RedirKind::StderrAppend => {
+                            err_route = BuiltinErrRoute::File(r.kind, r.target.clone());
+                        }
+                        RedirKind::WriteBoth | RedirKind::AppendBoth => {
+                            err_route = BuiltinErrRoute::MergeStdout;
+                        }
+                        RedirKind::FdDup(2) => {
+                            if r.target == "1" {
+                                err_route = BuiltinErrRoute::MergeStdout;
+                            } else if r.target == "2" {
+                                err_route = BuiltinErrRoute::Inherit;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 // Builtins always write into a buffer first. That lets their
                 // stdout be redirected, piped to the next stage, or emitted
                 // once the pipeline finishes, whichever the context needs.
@@ -942,16 +1063,33 @@ fn run_value_pipeline(
                     .iter()
                     .map(|(k, _)| (k.clone(), env.borrow().get(k)))
                     .collect();
+                let saved_prefix = shell.prefix_env.clone();
                 for (k, v) in &env_overrides {
                     shell
                         .env
                         .borrow_mut()
                         .define(k.clone(), Value::Str(v.clone()));
+                    if let Some(slot) = shell.prefix_env.iter_mut().find(|(name, _)| name == k) {
+                        slot.1 = v.clone();
+                    } else {
+                        shell.prefix_env.push((k.clone(), v.clone()));
+                    }
                 }
                 let previous_capture = shell.output_capture.replace(String::new());
-                let result =
-                    builtins::run_builtin(shell, env, &name, &args, &blocks, input.clone());
-                let captured_text = shell.output_capture.take().unwrap_or_default();
+                let (result, stderr_text) = if matches!(err_route, BuiltinErrRoute::Inherit) {
+                    (
+                        builtins::run_builtin(shell, env, &name, &args, &blocks, input.clone()),
+                        None,
+                    )
+                } else {
+                    match crate::exec::capture::capture_stderr(|| {
+                        builtins::run_builtin(shell, env, &name, &args, &blocks, input.clone())
+                    }) {
+                        Ok((res, text)) => (res, Some(text)),
+                        Err(e) => (Err(e), None),
+                    }
+                };
+                let mut captured_text = shell.output_capture.take().unwrap_or_default();
                 shell.output_capture = previous_capture;
                 for (k, old) in saved_bindings {
                     let mut scope = shell.env.borrow_mut();
@@ -959,6 +1097,18 @@ fn run_value_pipeline(
                         Some(v) => scope.define(k, v),
                         None => {
                             scope.remove_local(&k);
+                        }
+                    }
+                }
+                shell.prefix_env = saved_prefix;
+                if let Some(text) = stderr_text {
+                    if !text.is_empty() {
+                        match &err_route {
+                            BuiltinErrRoute::File(kind, path) => {
+                                write_redirect(*kind, path, &text)?;
+                            }
+                            BuiltinErrRoute::MergeStdout => captured_text.push_str(&text),
+                            BuiltinErrRoute::Inherit => {}
                         }
                     }
                 }
@@ -1073,12 +1223,29 @@ fn run_value_pipeline(
     Ok(input.unwrap_or(Value::Nil))
 }
 
+/// Where a builtin's stderr diagnostics should be routed.
+enum BuiltinErrRoute {
+    Inherit,
+    File(RedirKind, String),
+    MergeStdout,
+}
+
 /// Builtins that manage their own `last_status` instead of implicitly
 /// succeeding when they produce output.
 fn preserves_status(name: &str) -> bool {
     matches!(
         name,
-        "fg" | "wait" | "test" | "[" | "[[" | "command" | "type" | "read"
+        "fg" | "wait"
+            | "test"
+            | "["
+            | "[["
+            | "command"
+            | "type"
+            | "read"
+            | "eval"
+            | "source"
+            | "."
+            | "shift"
     )
 }
 
@@ -1088,6 +1255,81 @@ fn input_to_stdin(value: &Value) -> String {
         text.push('\n');
     }
     text
+}
+
+fn dup_process_fd(fd: i32) -> Result<OwnedFd, RshError> {
+    // SAFETY: fcntl duplicates an existing descriptor; we own the result.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        return Err(RshError::new(format!(
+            "cannot save fd {fd}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: fcntl returned a fresh owned descriptor.
+    Ok(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(dup) })
+}
+
+struct StdRestore {
+    saved: [OwnedFd; 3],
+}
+
+impl Drop for StdRestore {
+    fn drop(&mut self) {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: restoring the saved standard descriptors; values are valid.
+        unsafe {
+            for (fd, saved) in self.saved.iter().enumerate() {
+                libc::dup2(
+                    <OwnedFd as std::os::fd::AsRawFd>::as_raw_fd(saved),
+                    fd as i32,
+                );
+            }
+        }
+    }
+}
+
+/// Run `f` with the compound command's redirections applied to process
+/// descriptors 0/1/2, restoring them afterwards (including on error).
+pub fn with_redirected_std<T>(
+    shell: &mut Shell,
+    env: &EnvRef,
+    redirs: &[Redir],
+    f: impl FnOnce(&mut Shell) -> Result<T, RshError>,
+) -> Result<T, RshError> {
+    let planned = plan_redirs(shell, env, redirs)?;
+    let io = build_stage_io(&planned, None, None)?;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    let guard = StdRestore {
+        saved: [dup_process_fd(0)?, dup_process_fd(1)?, dup_process_fd(2)?],
+    };
+    for (fd, target) in [
+        (0i32, io.stdin.as_ref()),
+        (1, io.stdout.as_ref()),
+        (2, io.stderr.as_ref()),
+    ] {
+        if let Some(target) = target {
+            // SAFETY: dup2 installs the opened redirection target on a
+            // standard descriptor; the guard restores it on drop.
+            if unsafe { libc::dup2(<OwnedFd as std::os::fd::AsRawFd>::as_raw_fd(target), fd) } < 0 {
+                return Err(RshError::new(format!(
+                    "redirection dup2 to fd {fd}: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+    }
+    // Builtins normally write into `output_capture` when set (e.g. inside
+    // eval). Clear it while the compound body runs so its output goes to the
+    // redirected descriptors, then restore.
+    let saved_capture = shell.output_capture.take();
+    let result = f(shell);
+    let _ = std::io::stdout().flush();
+    drop(guard);
+    shell.output_capture = saved_capture;
+    result
 }
 
 /// Run one external command in a captured pipeline. Its stdout becomes a list
@@ -1100,11 +1342,11 @@ fn run_captured_external(
     let program = match &ext.program {
         ExecResolution::Found(p) => p.clone(),
         ExecResolution::NotFound => {
-            command_not_found(&ext.name);
+            emit_ext_stderr(ext, &command_not_found_text(&ext.name));
             return Ok((127, Value::list(Vec::new())));
         }
         ExecResolution::NotExecutable(p) => {
-            eprintln!("rsh: permission denied: {}", p.display());
+            emit_ext_stderr(ext, &format!("rsh: permission denied: {}\n", p.display()));
             return Ok((126, Value::list(Vec::new())));
         }
     };
@@ -1194,9 +1436,13 @@ fn run_captured_external(
     };
     let value = if capture_stdout {
         let text = String::from_utf8_lossy(&output.stdout);
-        Value::list(text.lines().map(|l| Value::Str(l.to_string())).collect())
+        if text.is_empty() {
+            Value::Nil
+        } else {
+            Value::list(text.lines().map(|l| Value::Str(l.to_string())).collect())
+        }
     } else {
-        Value::list(Vec::new())
+        Value::Nil
     };
     Ok((status, value))
 }

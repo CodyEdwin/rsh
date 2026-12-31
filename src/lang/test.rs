@@ -136,6 +136,7 @@ fn is_unary(op: &str) -> bool {
             | "-c"
             | "-n"
             | "-z"
+            | "-t"
     )
 }
 
@@ -188,6 +189,14 @@ fn eval_unary(op: &str, operand: &str) -> bool {
         "-c" => path
             .metadata()
             .map(|m| (m.mode() & libc::S_IFMT) == libc::S_IFCHR)
+            .unwrap_or(false),
+        "-t" => operand
+            .trim()
+            .parse::<i32>()
+            .map(|fd| {
+                // SAFETY: isatty has no memory-safety preconditions.
+                unsafe { libc::isatty(fd) == 1 }
+            })
             .unwrap_or(false),
         _ => false,
     }

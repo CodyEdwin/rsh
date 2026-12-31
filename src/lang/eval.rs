@@ -45,7 +45,7 @@ impl Shell {
                 Flow::Normal(v) => result = v,
                 other => return Ok(other),
             }
-            if self.exit_requested.is_some() {
+            if self.exit_requested.is_some() || self.loop_action.is_some() {
                 break;
             }
             if self.errexit
@@ -204,9 +204,19 @@ impl Shell {
                 let mut result = Value::Nil;
                 let mut body_status = 0i32;
                 for item in items {
-                    let child = Env::child(env);
-                    child.borrow_mut().define(var.clone(), item);
-                    match self.exec_program(body, &child)? {
+                    // Bash loop variables and body assignments live in the
+                    // current shell environment (they persist after the loop).
+                    env.borrow_mut().define(var.clone(), item);
+                    let flow = self.exec_program(body, env)?;
+                    let action = self.loop_action.take();
+                    if let Some(action) = action {
+                        body_status = self.last_status;
+                        match action {
+                            crate::shell::LoopAction::Break => break,
+                            crate::shell::LoopAction::Continue => continue,
+                        }
+                    }
+                    match flow {
                         Flow::Normal(v) => result = v,
                         Flow::Continue => {
                             body_status = self.last_status;
@@ -246,7 +256,16 @@ impl Shell {
                     if iterations > 1_000_000 {
                         return Err(RshError::new("while loop exceeded 1,000,000 iterations"));
                     }
-                    match self.exec_program(body, env)? {
+                    let flow = self.exec_program(body, env)?;
+                    let action = self.loop_action.take();
+                    if let Some(action) = action {
+                        body_status = self.last_status;
+                        match action {
+                            crate::shell::LoopAction::Break => break,
+                            crate::shell::LoopAction::Continue => continue,
+                        }
+                    }
+                    match flow {
                         Flow::Normal(v) => result = v,
                         Flow::Continue => {
                             body_status = self.last_status;
@@ -262,6 +281,34 @@ impl Shell {
                 }
                 self.last_status = body_status;
                 Ok(Flow::Normal(result))
+            }
+            Stmt::Redirected { inner, redirs, .. } => {
+                crate::exec::with_redirected_std(self, env, redirs, |shell| {
+                    shell.exec_stmt(inner, env)
+                })
+            }
+            Stmt::Case { word, arms, .. } => {
+                let value = crate::exec::expand::expand_target(self, env, &word.raw, word.span)?;
+                for arm in arms {
+                    for pattern in &arm.patterns {
+                        let pat = crate::exec::expand::expand_target(
+                            self,
+                            env,
+                            &pattern.raw,
+                            pattern.span,
+                        )?;
+                        let matched = match glob::Pattern::new(&pat) {
+                            Ok(p) => p.matches(&value),
+                            Err(_) => pat == value,
+                        };
+                        if matched {
+                            self.last_status = 0;
+                            return self.exec_program(&arm.body, env);
+                        }
+                    }
+                }
+                self.last_status = 0;
+                Ok(Flow::Normal(Value::Nil))
             }
             Stmt::Return(expr) => {
                 let value = match expr {
@@ -460,16 +507,31 @@ impl Shell {
             let ch = chars[i];
             if ch == '\\' && i + 1 < chars.len() {
                 let next = chars[i + 1];
-                out.push(match next {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    '\\' => '\\',
-                    '"' => '"',
-                    '{' => '{',
-                    '$' => '$',
-                    other => other,
-                });
+                if strict {
+                    // rsh language string escapes.
+                    out.push(match next {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '\\' => '\\',
+                        '"' => '"',
+                        '{' => '{',
+                        '$' => '$',
+                        other => other,
+                    });
+                } else {
+                    // Shell double-quote semantics: backslash only escapes
+                    // $, `, ", \ and newline; anything else keeps the slash
+                    // (e.g. `grep "a\|b"` and Windows paths).
+                    match next {
+                        '\\' | '"' | '$' | '`' => out.push(next),
+                        '\n' => {}
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                }
                 i += 2;
                 continue;
             }
@@ -503,6 +565,45 @@ impl Shell {
                 }
                 if next == '$' {
                     out.push_str(&std::process::id().to_string());
+                    i += 2;
+                    continue;
+                }
+                if next == '#' {
+                    out.push_str(&self.positional.len().to_string());
+                    i += 2;
+                    continue;
+                }
+                if next == '!' {
+                    out.push_str(
+                        &self
+                            .last_bg_pid
+                            .map(|pid| pid.to_string())
+                            .unwrap_or_default(),
+                    );
+                    i += 2;
+                    continue;
+                }
+                if next == '@' || next == '*' {
+                    out.push_str(&self.positional.join(" "));
+                    i += 2;
+                    continue;
+                }
+                if next == '0' {
+                    out.push_str(&self.arg0);
+                    i += 2;
+                    continue;
+                }
+                if next.is_ascii_digit() {
+                    let index = (next as u8 - b'0') as usize;
+                    if self.nounset && index > self.positional.len() {
+                        return Err(RshError::at(format!("undefined variable: ${index}"), span));
+                    }
+                    out.push_str(
+                        self.positional
+                            .get(index.saturating_sub(1))
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                    );
                     i += 2;
                     continue;
                 }

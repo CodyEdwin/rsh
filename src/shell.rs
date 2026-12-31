@@ -10,6 +10,13 @@ use crate::lang::builtins;
 use crate::lang::value::{Env, EnvRef, RshError, Value};
 use crate::prompt::PromptConfig;
 
+/// Loop control requested by the `break`/`continue` builtins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopAction {
+    Break,
+    Continue,
+}
+
 pub struct Shell {
     pub interactive: bool,
     /// Global lexical environment.
@@ -26,13 +33,25 @@ pub struct Shell {
     pub nounset: bool,
     /// `set -o pipefail`: a pipeline's status is its last non-zero stage.
     pub pipefail: bool,
-    /// Positional parameters (`set -- a b`).
+    /// Positional parameters (`set -- a b` or script arguments).
     pub positional: Vec<String>,
+    /// Name used for `$0`.
+    pub arg0: String,
+    /// Prefix `NAME=value` assignments active for the builtin currently
+    /// running; propagated to commands spawned by `command`/`eval`/`source`.
+    pub prefix_env: Vec<(String, String)>,
     /// True when the last command chain ended in a skipped &&/|| branch, which
     /// bash exempts from `errexit`.
     pub last_errexit_exempt: bool,
     /// Set by the `exit` builtin; callers stop executing when present.
     pub exit_requested: Option<i32>,
+    /// Set by the `break`/`continue` builtins when used as commands in an
+    /// `&&` chain or condition; the nearest POSIX loop consumes it.
+    pub loop_action: Option<LoopAction>,
+    /// PID of the most recent background job, expanded by `$!`.
+    pub last_bg_pid: Option<i32>,
+    /// Command registered with `trap '...' EXIT` (run at noninteractive exit).
+    pub exit_trap: Option<String>,
     /// True once interactive rc files have been sourced.
     pub rc_loaded: bool,
     pub start_time: Instant,
@@ -59,8 +78,13 @@ impl Shell {
             nounset: false,
             pipefail: false,
             positional: Vec::new(),
+            arg0: "rsh".to_string(),
+            prefix_env: Vec::new(),
             last_errexit_exempt: false,
             exit_requested: None,
+            loop_action: None,
+            last_bg_pid: None,
+            exit_trap: None,
             rc_loaded: false,
             start_time: Instant::now(),
             jobs: JobTable::new(),
@@ -119,6 +143,32 @@ impl Shell {
     /// Does the variable exist lexically or in the process environment?
     pub fn has_var(&self, name: &str) -> bool {
         self.env.borrow().get(name).is_some() || std::env::var_os(name).is_some()
+    }
+
+    /// Run the EXIT trap (if any) and return the final process status. If the
+    /// trap calls `exit N`, that overrides the status; otherwise the original
+    /// status is preserved even if the trap's last command failed.
+    pub fn run_exit_trap(&mut self, status: i32) -> i32 {
+        let Some(src) = self.exit_trap.take() else {
+            return status;
+        };
+        let saved_exit = self.exit_requested.take();
+        let saved_status = self.last_status;
+        match crate::lang::parser::parse_program(&src) {
+            Ok(program) => {
+                let env = self.env.clone();
+                if let Err(e) = self.run_program_result(&program, &env) {
+                    eprintln!("rsh: trap: {}", e.message);
+                }
+            }
+            Err(e) => eprintln!("rsh: trap: {}", e.message),
+        }
+        if let Some(code) = self.exit_requested.take() {
+            return code;
+        }
+        self.exit_requested = saved_exit;
+        self.last_status = saved_status;
+        status
     }
 
     /// Assign through the lexical chain.

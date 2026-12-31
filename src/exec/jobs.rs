@@ -274,7 +274,19 @@ pub fn bi_wait(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
     } else {
         let mut jobs = Vec::new();
         for spec in args {
-            let Some(idx) = shell.jobs.find_index(Some(spec)) else {
+            let idx = if let Some(stripped) = spec.strip_prefix('%') {
+                shell.jobs.find_index(Some(&format!("%{stripped}")))
+            } else if let Ok(pid) = spec.parse::<i32>() {
+                shell
+                    .jobs
+                    .jobs
+                    .iter()
+                    .position(|j| j.pids.contains(&pid))
+                    .or_else(|| shell.jobs.find_index(Some(spec)))
+            } else {
+                shell.jobs.find_index(Some(spec))
+            };
+            let Some(idx) = idx else {
                 return Err(RshError::new(format!("wait: no such job: {spec}")));
             };
             jobs.push(shell.jobs.jobs[idx].clone());
@@ -436,6 +448,11 @@ pub fn wait_foreground_detailed(
 /// prompt, from `jobs`, and from `wait`. Finished jobs are removed and (in
 /// interactive shells) reported.
 pub fn reap_jobs(shell: &mut Shell) {
+    if !shell.interactive {
+        // Non-interactive shells keep finished jobs in the table so
+        // `wait $!`/`wait PID` can still collect their exit status.
+        return;
+    }
     let mut lines: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < shell.jobs.jobs.len() {

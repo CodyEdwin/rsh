@@ -22,9 +22,10 @@ rsh                 # interactive reichsh
   bash idioms natively: `$(...)`, backticks, `$((...))`, `${NAME:-default}`,
   `2>&1` / `&>` / heredocs / here-strings, `VAR=val cmd`, `if ...; then ...
   fi`, `for ...; do ... done`, `while`/`until`, `[[ ... ]]`, `set -e`/
-  `-u`/`-o pipefail`, `command -v`, `type`, `eval`, `.`/`source` and `read`.
-  Unsupported bash syntax fails with an actionable hint instead of silently
-  misbehaving.
+  `-u`/`-o pipefail`, `case ... esac`, `${v#pat}`/`${v%pat}`/`${v:off:len}`/
+  `${v//pat/rep}` expansions, `trap ... EXIT`, `command -v`, `type`, `eval`,
+  `.`/`source`, `read` and `while read ... < file`. Unsupported bash syntax
+  fails with an actionable hint instead of silently misbehaving.
 - **Native execution** — external commands are resolved against `PATH` and
   spawned directly (`fork`/`exec`). Pure external pipelines are real OS
   pipelines with `O_CLOEXEC` pipes and process-group job control. Bash is not
@@ -201,13 +202,20 @@ A statement that is not a keyword, assignment or expression is a command line:
 
 - words, `'single'` and `"double"` quotes, ANSI-C `$'...'` quoting, backslash
   escapes, `$NAME`, `${NAME}`, `${NAME:-default}`, `${NAME:=default}`,
-  `${NAME:+alt}`, `${NAME:?message}`, `${#NAME}`, `$?` (last exit status),
-  `$$` (pid), `{expr}` inside double quotes
+  `${NAME:+alt}`, `${NAME:?message}`, `${#NAME}`, `${NAME#pat}`,
+  `${NAME##pat}`, `${NAME%pat}`, `${NAME%%pat}`, `${NAME:off[:len]}`,
+  `${NAME/pat/rep}`, `${NAME//pat/rep}`, `$?` (last exit status), `$$` (pid),
+  `$!` (last background pid), `{expr}` inside double quotes
 - command substitution with `$(...)` and backticks (quoted stays one argument,
   unquoted splits on whitespace) and integer arithmetic `$((...))`
 - tilde expansion (`~`, `~/dir`), globbing of unquoted `*`, `?`, `[...]`
   (dotfiles require an explicit leading dot; no match keeps the pattern)
-- variables are **not** word-split; each shell word stays one argument
+- variables are **not** word-split; each shell word stays one argument.
+  Double quotes follow POSIX backslash rules (backslash only escapes `$`,
+  `` ` ``, `"`, `\` and newline; other backslashes are preserved, so
+  `grep "a\|b"` and Windows paths work). Inside `[[ ... ]]` operands expand
+  without word splitting or pathname globbing (`[[ $x == a* ]]` tests the
+  glob pattern)
 - redirections: `>` `>>` `<` `2>` `2>>`, descriptor duplication `2>&1`,
   `>&2`, `1>&2`, `N>&M`, combined `&>` / `&>>`, here-strings `<<< word` and
   heredocs `<<EOF`, `<<'EOF'`, `<<-EOF` (heredoc bodies are delivered via an
@@ -216,23 +224,33 @@ A statement that is not a keyword, assignment or expression is a command line:
   never leaking into the shell)
 - bash compound commands `if ...; then ...; elif ...; else ...; fi`,
   `for x in ...; do ...; done`, `while ...; do ...; done`, `until ...; do
-  ...; done`, including nesting and multiline layouts (each is parsed into
-  native rsh AST nodes, not run through bash)
+  ...; done`, `case WORD in pat|pat) ...;; *) ...;; esac`, including nesting
+  and multiline layouts (each is parsed into native rsh AST nodes, not run
+  through bash)
 - `[ ... ]`, `[[ ... ]]` and `test` expressions with file predicates,
-  string/integer comparisons, `!`, `&&`, `||` and parentheses (`[[ ]]` adds
-  glob pattern matching for `==`/`!=`)
-- `|` pipelines, `&&` / `||` chains, `;` and newline separators, trailing `&`
-  for background jobs (`cmd1 & cmd2` works; each `&` backgrounds its pipeline)
+  string/integer comparisons (including `[[ a < b ]]` with `!`, `&&`, `||`
+  and parentheses; `[[ ]]` adds glob pattern matching for `==`/`!=`)
+- compound commands accept trailing redirections (`for x in ...; done > out
+  2>&1`, `if ...; fi &> log`); scripts take positional arguments (`rsh
+  script.rsh a b`) expanded as `$0`..`$9`, `${10}`, `$#`, `$@`, `$*`,
+  `$!` (last background PID), with `"$@"` expanding to one argument per
+  positional; `wait PID` collects a background job's exit status
+- `|` pipelines, `&&` / `||` chains, pipeline negation `! cmd` (including
+  `if ! cmd; then ...`), `;` and newline separators, trailing `&` for
+  background jobs (`cmd1 & cmd2` works; each `&` backgrounds its pipeline)
 - `^cmd` forces the external binary even when a builtin has the same name
   (e.g. `^sort -r`)
 
-Subshell syntax `( ... )`, process substitution `<(...)`, `case`/`esac`,
-arrays and `case`-style advanced parameter expansion are not implemented;
-unsupported forms report an error or a hint suggesting `bash -c '...'`
-instead of being passed through literally. `read` consumes one line in
-pipelines/heredocs, but a `while read ...; do ...; done < file` loop is not
-streaming yet: the redirected file is re-read for each iteration, so use
-`cat file | each { |line| ... }` or `bash -c` for that pattern.
+Subshell syntax `( ... )`, process substitution `<(...)`, brace groups
+`{ ...; }`, arrays, `case` fallthrough (`;&`/`;;&`), `[[ ... =~ ... ]]`
+regex matching and less common parameter expansions (e.g. `${v^^}`) are not
+implemented; unsupported forms report an error or a hint suggesting
+`bash -c '...'` instead of being passed through literally. Pipelines/`&&`
+chains attached directly after a compound command (`if ...; fi | cat` or
+`done && echo`) are not parsed yet; put the compound on its own statement or
+use `bash -c`. In `[[ $x == $pattern ]]` the right-hand side is always
+treated as a glob pattern (quoting the pattern does not force a literal
+comparison).
 
 Pipelines are either **pure external** (real OS pipes, direct terminal I/O,
 job control) or **value pipelines** when any stage is a builtin or rsh
@@ -266,11 +284,14 @@ POSIX-style builtins and options:
 - `set -e` / `set +e` (errexit, non-interactive), `set -u` / `set +u`
   (nounset, fatal unset expansion), `set -o pipefail` / `set +o pipefail`
   (last non-zero pipeline status); `set -- a b` sets positional parameters
-- `command -v NAME` / `command -V NAME` and `type NAME` report aliases,
-  builtins, functions and external paths; `command NAME args...` runs bypassing
-  functions
-- `eval CODE`, `. FILE` / `source FILE`, `read [-r] VAR...`, and `trap`
-  (accepted; traps are not dispatched yet)
+- `command -v NAME` / `command -V NAME` and `type [-t|-p] NAME` report
+  aliases, keywords, builtins, functions and external paths; `command NAME
+  args...` runs bypassing functions and propagates prefix env assignments.
+- `eval CODE`, `. FILE [ARGS...]` / `source FILE [ARGS...]`,
+  `read [-r] VAR...`, `shift [N]`, `test -t FD`, the `:` no-op builtin and
+  `trap 'CMD' EXIT` (dispatched at exit of `-c`/scripts/stdin; signal traps
+  accepted as no-ops); `break`/`continue` also work as commands
+  (`[ cond ] && break`) inside POSIX loops
 - `test`, `[` and `[[` for file, string and integer expressions
 
 Bash-style `NAME=value` assignments (no spaces around `=`) use shell word

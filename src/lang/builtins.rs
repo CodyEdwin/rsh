@@ -11,10 +11,10 @@ use crate::shell::Shell;
 
 /// Command names dispatched as builtins when they appear in command position.
 pub const COMMAND_BUILTINS: &[&str] = &[
-    ".", "[", "[[", "alias", "bg", "cd", "command", "disown", "each", "echo", "env", "eval",
-    "exit", "export", "fg", "first", "help", "jobs", "json", "last", "len", "map", "open", "print",
-    "prompt", "pwd", "quit", "read", "save", "set", "skip", "sort", "source", "take", "test",
-    "trap", "type", "unalias", "unset", "wait", "where",
+    ".", ":", "[", "[[", "alias", "bg", "break", "cd", "command", "continue", "disown", "each",
+    "echo", "env", "eval", "exit", "export", "fg", "first", "help", "jobs", "json", "last", "len",
+    "map", "open", "print", "prompt", "pwd", "quit", "read", "save", "set", "shift", "skip",
+    "sort", "source", "take", "test", "trap", "type", "unalias", "unset", "wait", "where",
 ];
 
 /// Expression builtins installed as native functions in the global scope.
@@ -710,12 +710,15 @@ pub fn run_builtin(
         "export" => bi_export(env, args),
         "unset" => bi_unset(env, args),
         "source" | "." => bi_source(shell, env, args),
+        ":" => Ok(Value::Nil),
+        "shift" => bi_shift(shell, args),
+        "break" | "continue" => bi_loop_control(shell, name, args),
         "set" => bi_set(shell, args),
         "eval" => bi_eval(shell, env, args),
         "type" => bi_type(shell, env, args),
         "command" => bi_command(shell, env, args, &input),
         "read" => bi_read(shell, args, &input),
-        "trap" => Ok(Value::Nil),
+        "trap" => bi_trap(shell, args),
         "test" | "[" | "[[" => bi_test(shell, name, args),
         "prompt" => {
             match shell.prompt.apply_command(args) {
@@ -984,16 +987,28 @@ fn bi_unset(env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
 }
 
 fn bi_source(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
-    for name in args {
-        let path = expand_tilde(name);
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| RshError::new(format!("source: {e}")))?;
-        let program = parse_program(&text)?;
-        shell.run_program_result(&program, env)?;
-        if shell.exit_requested.is_some() {
-            break;
-        }
+    let Some(first) = args.first() else {
+        return Err(RshError::new("source: filename argument required"));
+    };
+    let path = expand_tilde(first);
+    let text = std::fs::read_to_string(&path).map_err(|e| RshError::new(format!("source: {e}")))?;
+    let program = parse_program(&text)?;
+    // `. file arg1 arg2` temporarily sets the positional parameters.
+    let saved_positional = if args.len() > 1 {
+        Some(std::mem::replace(&mut shell.positional, args[1..].to_vec()))
+    } else {
+        None
+    };
+    let result = if program.stmts.is_empty() {
+        shell.last_status = 0;
+        Ok(Value::Nil)
+    } else {
+        shell.run_program_result(&program, env)
+    };
+    if let Some(saved) = saved_positional {
+        shell.positional = saved;
     }
+    result?;
     Ok(Value::Nil)
 }
 
@@ -1046,6 +1061,59 @@ fn bi_set(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
     Ok(Value::Nil)
 }
 
+fn bi_trap(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
+    let is_exit = |s: &str| s == "0" || s.eq_ignore_ascii_case("EXIT");
+    match args {
+        [] => {
+            if let Some(cmd) = &shell.exit_trap {
+                shell.emit(&format!("trap -- '{cmd}' EXIT\n"));
+            }
+        }
+        [first, rest @ ..] if first == "-" => {
+            if rest.iter().any(|s| is_exit(s)) {
+                shell.exit_trap = None;
+            }
+        }
+        [cmd, rest @ ..] if !rest.is_empty() && rest.iter().any(|s| is_exit(s)) => {
+            shell.exit_trap = Some(cmd.clone());
+        }
+        // Signal traps without EXIT are accepted as no-ops for now.
+        _ => {}
+    }
+    Ok(Value::Nil)
+}
+
+fn bi_loop_control(shell: &mut Shell, name: &str, args: &[String]) -> Result<Value, RshError> {
+    if !args.is_empty() {
+        return Err(RshError::new(format!(
+            "{name}: numeric loop levels are not supported"
+        )));
+    }
+    shell.loop_action = Some(if name == "break" {
+        crate::shell::LoopAction::Break
+    } else {
+        crate::shell::LoopAction::Continue
+    });
+    shell.last_status = 0;
+    Ok(Value::Nil)
+}
+
+fn bi_shift(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
+    let n = match args.first() {
+        Some(a) => a
+            .parse::<usize>()
+            .map_err(|_| RshError::new(format!("shift: not a number: '{a}'")))?,
+        None => 1,
+    };
+    if n > shell.positional.len() {
+        shell.last_status = 1;
+        return Ok(Value::Nil);
+    }
+    shell.positional.drain(..n);
+    shell.last_status = 0;
+    Ok(Value::Nil)
+}
+
 fn bi_eval(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
     let src = args.join(" ");
     if src.trim().is_empty() {
@@ -1061,19 +1129,45 @@ struct CommandInfo {
     long: String,
     /// What `command -v` prints.
     short: String,
+    /// `type -t` classification.
+    kind: &'static str,
 }
 
 fn lookup_command(shell: &Shell, env: &EnvRef, name: &str) -> Option<CommandInfo> {
+    if matches!(
+        name,
+        "if" | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "in"
+            | "function"
+            | "time"
+            | "!"
+    ) {
+        return Some(CommandInfo {
+            long: "a shell keyword".to_string(),
+            short: name.to_string(),
+            kind: "keyword",
+        });
+    }
     if let Some(alias) = shell.aliases.get(name) {
         return Some(CommandInfo {
             long: format!("alias for '{alias}'"),
             short: name.to_string(),
+            kind: "alias",
         });
     }
     if is_command_builtin(name) {
         return Some(CommandInfo {
             long: "a shell builtin".to_string(),
             short: name.to_string(),
+            kind: "builtin",
         });
     }
     // Only user-defined functions count here; expression builtins (ls, cat,
@@ -1083,6 +1177,7 @@ fn lookup_command(shell: &Shell, env: &EnvRef, name: &str) -> Option<CommandInfo
             return Some(CommandInfo {
                 long: "a shell function".to_string(),
                 short: name.to_string(),
+                kind: "function",
             });
         }
     }
@@ -1090,18 +1185,42 @@ fn lookup_command(shell: &Shell, env: &EnvRef, name: &str) -> Option<CommandInfo
         crate::exec::ExecResolution::Found(path) => Some(CommandInfo {
             long: path.display().to_string(),
             short: path.display().to_string(),
+            kind: "file",
         }),
         _ => None,
     }
 }
 
 fn bi_type(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
+    let mut mode_t = false;
+    let mut mode_p = false;
+    let mut names: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-t" => mode_t = true,
+            "-p" => mode_p = true,
+            "-a" | "-f" => {}
+            other => names.push(other),
+        }
+    }
     let mut status = 0;
-    for name in args {
+    for name in names {
         match lookup_command(shell, env, name) {
-            Some(info) => shell.emit(&format!("{name} is {}\n", info.long)),
+            Some(info) => {
+                if mode_t {
+                    shell.emit(&format!("{}\n", info.kind));
+                } else if mode_p {
+                    if info.kind == "file" {
+                        shell.emit(&format!("{}\n", info.long));
+                    }
+                } else {
+                    shell.emit(&format!("{name} is {}\n", info.long));
+                }
+            }
             None => {
-                eprintln!("type: {name}: not found");
+                if !mode_t && !mode_p {
+                    eprintln!("type: {name}: not found");
+                }
                 status = 1;
             }
         }
@@ -1142,7 +1261,14 @@ fn bi_command(
     }
     let name = &args[0];
     let rest = &args[1..];
-    if is_command_builtin(name) {
+    // `env`/`sort` are hybrid names: with arguments (or a prefix environment)
+    // they mean the external tools, so `command env` must run the binary.
+    let shadowed = match name.as_str() {
+        "env" => !rest.is_empty() || !shell.prefix_env.is_empty(),
+        "sort" => !rest.is_empty(),
+        _ => false,
+    };
+    if is_command_builtin(name) && !shadowed {
         let value = run_builtin(shell, env, name, rest, &[], input.clone())?;
         return Ok(value);
     }
@@ -1154,6 +1280,9 @@ fn bi_command(
                 .args(rest)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            for (k, v) in &shell.prefix_env {
+                cmd.env(k, v);
+            }
             let stdin_text = input.as_ref().map(|v| {
                 let mut text = v.to_text();
                 if !text.is_empty() && !text.ends_with('\n') {
@@ -1233,20 +1362,21 @@ fn bi_read(shell: &mut Shell, args: &[String], input: &Option<Value>) -> Result<
     if names.is_empty() {
         names.push("REPLY".to_string());
     }
-    let mut line: Option<String> = match input {
+    // Pipeline/heredoc input is authoritative: an empty stream is EOF and
+    // must not fall back to reading the process stdin.
+    let line: Option<String> = match input {
         Some(Value::List(items)) => items.first().map(|v| v.to_text()),
         Some(Value::Str(s)) => Some(s.clone()),
-        _ => None,
-    };
-    if line.is_none() {
-        let mut buf = String::new();
-        let stdin = std::io::stdin();
-        let n = std::io::BufRead::read_line(&mut stdin.lock(), &mut buf)
-            .map_err(|e| RshError::new(format!("read: {e}")))?;
-        if n > 0 {
-            line = Some(buf);
+        Some(Value::Nil) => None,
+        Some(other) => Some(other.to_text()),
+        None => {
+            let mut buf = String::new();
+            let stdin = std::io::stdin();
+            let n = std::io::BufRead::read_line(&mut stdin.lock(), &mut buf)
+                .map_err(|e| RshError::new(format!("read: {e}")))?;
+            if n > 0 { Some(buf) } else { None }
         }
-    }
+    };
     let Some(mut text) = line else {
         shell.last_status = 1;
         return Ok(Value::Nil);

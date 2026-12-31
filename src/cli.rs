@@ -10,7 +10,7 @@ pub const HELP: &str = "\
 rsh — a fast, structured shell with a ble.sh-class editor and p10k-style prompt
 
 USAGE:
-    rsh [OPTIONS] [SCRIPT]
+    rsh [OPTIONS] [SCRIPT [ARGS...]]
 
 OPTIONS:
     -c, --command <CODE>   Evaluate CODE and exit
@@ -31,7 +31,7 @@ EXAMPLES:
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mode {
     Command(String),
-    Script(PathBuf),
+    Script { path: PathBuf, args: Vec<String> },
     Stdin,
     Interactive,
     Version,
@@ -49,11 +49,17 @@ pub fn parse_args(args: &[String]) -> Mode {
 fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
     let mut command: Option<String> = None;
     let mut script: Option<PathBuf> = None;
+    let mut script_args: Vec<String> = Vec::new();
     let mut force_interactive = false;
     let mut login = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
+        // Everything after the script path is a positional script argument.
+        if script.is_some() {
+            script_args.extend_from_slice(&args[i..]);
+            break;
+        }
         match arg.as_str() {
             "-c" | "--command" => {
                 let Some(code) = args.get(i + 1) else {
@@ -109,6 +115,7 @@ fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
             "--" => {
                 if let Some(s) = args.get(i + 1) {
                     script = Some(PathBuf::from(s));
+                    script_args.extend_from_slice(args.get(i + 2..).unwrap_or(&[]));
                 }
                 break;
             }
@@ -132,7 +139,10 @@ fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
     let mode = if let Some(code) = command {
         Mode::Command(code)
     } else if let Some(path) = script {
-        Mode::Script(path)
+        Mode::Script {
+            path,
+            args: script_args,
+        }
     } else if force_interactive
         || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
     {
@@ -180,9 +190,12 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
             eprintln!("Try 'rsh --help' for more information.");
             2
         }
-        Mode::Command(code) => run_noninteractive(&code, true),
-        Mode::Script(path) => match std::fs::read_to_string(&path) {
-            Ok(code) => run_noninteractive(&code, false),
+        Mode::Command(code) => run_noninteractive_args(&code, true, &[], "rsh"),
+        Mode::Script { path, args } => match std::fs::read_to_string(&path) {
+            Ok(code) => {
+                let arg0 = path.to_string_lossy().into_owned();
+                run_noninteractive_args(&code, false, &args, &arg0)
+            }
             Err(e) => {
                 eprintln!("rsh: {}: {e}", path.display());
                 127
@@ -191,7 +204,7 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
         Mode::Stdin => {
             let mut input = String::new();
             match std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
-                Ok(_) => run_noninteractive(&input, false),
+                Ok(_) => run_noninteractive_args(&input, false, &[], "rsh"),
                 Err(e) => {
                     eprintln!("rsh: stdin: {e}");
                     1
@@ -212,8 +225,15 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
 /// `-c` mode a final non-nil value is printed like the interactive REPL does,
 /// so value pipelines (`rsh -c 'ls("/etc") | where ...'`) show their result.
 pub fn run_noninteractive(code: &str, echo_result: bool) -> i32 {
+    run_noninteractive_args(code, echo_result, &[], "rsh")
+}
+
+/// Run source with positional arguments (`$1`, `$#`, `$@`) and `$0`.
+pub fn run_noninteractive_args(code: &str, echo_result: bool, args: &[String], arg0: &str) -> i32 {
     let mut shell = Shell::new(false);
-    match shell.run_source(code) {
+    shell.positional = args.to_vec();
+    shell.arg0 = arg0.to_string();
+    let status = match shell.run_source(code) {
         Ok(value) => {
             if echo_result && !value.is_nil() {
                 println!("{}", value.to_text());
@@ -224,7 +244,8 @@ pub fn run_noninteractive(code: &str, echo_result: bool) -> i32 {
             report_runtime_error(&e);
             shell.exit_requested.unwrap_or(1)
         }
-    }
+    };
+    shell.run_exit_trap(status)
 }
 
 pub fn report_runtime_error(e: &RshError) {
@@ -256,17 +277,29 @@ mod tests {
         );
         assert_eq!(
             parse_args(&args(&["script.rsh"])),
-            Mode::Script(PathBuf::from("script.rsh"))
+            Mode::Script {
+                path: PathBuf::from("script.rsh"),
+                args: Vec::new()
+            }
         );
         assert_eq!(
             parse_args(&args(&["--", "-odd"])),
-            Mode::Script(PathBuf::from("-odd"))
+            Mode::Script {
+                path: PathBuf::from("-odd"),
+                args: Vec::new()
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["a", "b", "-x"])),
+            Mode::Script {
+                path: PathBuf::from("a"),
+                args: args(&["b", "-x"])
+            }
         );
         assert_eq!(parse_args(&args(&["--version"])), Mode::Version);
         assert_eq!(parse_args(&args(&["-h"])), Mode::Help);
         assert!(matches!(parse_args(&args(&["-c"])), Mode::Error(_)));
         assert!(matches!(parse_args(&args(&["--bogus"])), Mode::Error(_)));
-        assert!(matches!(parse_args(&args(&["a", "b"])), Mode::Error(_)));
 
         // Login-shell flags, alone and combined as `-lc` / `-ilc`.
         assert_eq!(
@@ -287,7 +320,10 @@ mod tests {
         );
         assert_eq!(
             parse_args(&args(&["-il", "script.rsh"])),
-            Mode::Script(PathBuf::from("script.rsh"))
+            Mode::Script {
+                path: PathBuf::from("script.rsh"),
+                args: Vec::new()
+            }
         );
         assert!(matches!(parse_args(&args(&["-lc"])), Mode::Error(_)));
         assert!(matches!(parse_args(&args(&["-ci"])), Mode::Error(_)));

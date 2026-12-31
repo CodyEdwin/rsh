@@ -198,6 +198,9 @@ impl ArithParser<'_> {
                 Some(c @ ('*' | '/' | '%')) => c,
                 _ => break,
             };
+            if op == '*' && self.chars.get(self.pos + 1) == Some(&'*') {
+                break;
+            }
             self.pos += 1;
             let right = self.parse_unary()?;
             left = match op {
@@ -239,8 +242,33 @@ impl ArithParser<'_> {
                 self.pos += 1;
                 Ok(!self.parse_unary()?)
             }
-            _ => self.parse_primary(),
+            _ => self.parse_power(),
         }
+    }
+
+    /// `**` binds tighter than unary operators and is right-associative.
+    fn parse_power(&mut self) -> Result<i64, String> {
+        let base = self.parse_primary()?;
+        if self.eat("**") {
+            let exp = self.parse_unary()?;
+            if exp < 0 {
+                return Err("negative exponent".into());
+            }
+            let mut result: i64 = 1;
+            let mut b = base;
+            let mut e = exp as u64;
+            while e > 0 {
+                if e & 1 == 1 {
+                    result = result.wrapping_mul(b);
+                }
+                e >>= 1;
+                if e > 0 {
+                    b = b.wrapping_mul(b);
+                }
+            }
+            return Ok(result);
+        }
+        Ok(base)
     }
 
     fn parse_primary(&mut self) -> Result<i64, String> {
@@ -333,6 +361,10 @@ mod tests {
     fn basic_arithmetic_and_precedence() {
         assert_eq!(eval_str("1 + 2 * 3").unwrap(), 7);
         assert_eq!(eval_str("(1 + 2) * 3").unwrap(), 9);
+        assert_eq!(eval_str("2 ** 10").unwrap(), 1024);
+        assert_eq!(eval_str("2 ** 3 ** 2").unwrap(), 512);
+        assert_eq!(eval_str("-2 ** 2").unwrap(), -4);
+        assert!(eval_str("2 ** -1").is_err());
         assert_eq!(eval_str("10 / 3").unwrap(), 3);
         assert_eq!(eval_str("10 % 3").unwrap(), 1);
         assert_eq!(eval_str("-2 + 5").unwrap(), 3);

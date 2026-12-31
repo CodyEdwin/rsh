@@ -531,6 +531,95 @@ const STATEMENT_KEYWORDS: &[&str] = &[
     "let", "fn", "if", "else", "for", "while", "return", "break", "continue",
 ];
 
+/// True for bash-style `name() { ... }` function definitions.
+fn looks_like_bash_function(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes
+        .first()
+        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_'))
+    {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'(') || bytes.get(i + 1) != Some(&b')') {
+        return false;
+    }
+    let mut j = i + 2;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    bytes.get(j) == Some(&b'{')
+}
+
+/// True for `! cmd` (bang followed by whitespace). `!expr` without a space
+/// stays an rsh logical-not expression.
+fn starts_with_bang_pipeline(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    bytes.first() == Some(&b'!') && bytes.get(1).is_some_and(|b| b.is_ascii_whitespace())
+}
+
+/// True when a top-level single `|` pipeline operator appears outside quotes
+/// and brackets (logical `||` is an expression operator, not a pipe).
+fn has_top_level_pipe(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut depth = 0i32;
+    let mut comment = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if comment {
+            if b == b'\n' {
+                comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => i += 2,
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                comment = true;
+                i += 1;
+            }
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b')' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'|' if depth <= 0 => {
+                if bytes.get(i + 1) != Some(&b'|') && (i == 0 || bytes[i - 1] != b'|') {
+                    return true;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// True when a top-level `|`, `&` pipeline/logical/background operator appears
 /// outside quotes and brackets. `ls("/etc") | where ...` starts like an
 /// expression but is a command pipeline.
@@ -1168,7 +1257,7 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
         return Ok(Stmt::Expr(Expr::new(ExprKind::Nil, Span::default())));
     }
     let word = first_word(source);
-    if matches!(word, "case" | "select") {
+    if matches!(word, "select") {
         return Err(ParseError {
             message: format!(
                 "'{word}' is not supported by rsh; use if/elif or run it via bash -c '...'"
@@ -1198,6 +1287,13 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
     }
     if crate::lang::posix::is_compound_statement(source) {
         return crate::lang::posix::parse_compound(source);
+    }
+    if looks_like_bash_function(source) {
+        return Err(ParseError {
+            message: "bash function syntax 'name() { ... }' is not supported; use `fn name(params) { ... }` or run via bash -c '...'".into(),
+            span: Span::new(0, source.len()),
+            incomplete: false,
+        });
     }
     if STATEMENT_KEYWORDS.contains(&word) && !looks_like_assignment(source) {
         let mut parser = Parser::new(source)?;
@@ -1254,14 +1350,19 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
                 }
             }
         }
-    } else if mode == Mode::CommandFirst && looks_like_expression(source) {
-        // A statement starting with a digit, quote, `!` or `-` is an
+    } else if mode == Mode::CommandFirst
+        && looks_like_expression(source)
+        && !starts_with_bang_pipeline(source)
+    {
+        // A statement starting with a digit, quote, `!expr` or `-` is an
         // expression even when it contains `&&`/`||`; a statement starting
         // with `name(` + a top-level pipe (`ls(...) | where`) is a pipeline.
+        // `!` followed by whitespace is bash pipeline negation (`! cmd`),
+        // which must go through the command-line parser instead.
         let unambiguous_expr = matches!(
             source.as_bytes().first(),
             Some(b'0'..=b'9' | b'"' | b'\'' | b'!' | b'-')
-        );
+        ) && !has_top_level_pipe(source);
         if unambiguous_expr || !has_top_level_command_operator(source) {
             let mut parser = Parser::new(source)?;
             let expr = parser.parse_expr(0)?;

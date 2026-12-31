@@ -3,6 +3,73 @@
 All notable user-visible changes are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.4.0 — 2026-12-31
+
+- **`case ... esac`:** bash-style case statements with glob patterns,
+  `pat|pat)` alternatives, `*)` defaults, nesting inside loops/ifs and other
+  cases, trailing redirections, and optional final `;;`. Fallthrough
+  operators (`;&`, `;;&`) report a clear unsupported error.
+- **Parameter expansion operators:** `${v#pat}`, `${v##pat}`, `${v%pat}`,
+  `${v%%pat}` prefix/suffix removal, `${v:offset}` / `${v:offset:length}`
+  substring (with arithmetic offsets, negatives), and `${v/pat/rep}`,
+  `${v//pat/rep}`, `${v/#pat/rep}`, `${v/%pat/rep}` replacement with glob
+  patterns.
+- **EXIT trap dispatch:** `trap 'cmd' EXIT` runs at exit of `-c`, scripts and
+  stdin shells, preserving the original status unless the trap calls `exit`;
+  `trap - EXIT` clears it; signal traps remain accepted no-ops.
+- **Streaming `while read ... < file` loops** now work because compound
+  commands support stdin redirection at the fd level.
+- **Compatibility matrices preserved:** all 9 bash audit matrices (650+
+  cases) live in `tests/compat/` with `run.sh` and a README; portability fixes
+  for `$HOME`-dependent expectations.
+
+
+- **Pipeline negation `!`:** `! command`, `! cmd1 | cmd2` and `if ! pgrep -f
+  'x' >/dev/null; then ...; fi` now work natively and invert the pipeline's
+  exit status (external commands, pipelines and builtins; `!true`/`!x`
+  without a space remain the rsh logical-not expression). Command
+  substitution results in assignments and redirection targets keep their
+  newlines intact instead of being word-split.
+- **Audit fixes (passes 4–8):** nested `${A:-${B:-default}}`
+  and quoted defaults expand correctly; arithmetic supports nested
+  `$((1 + $((2*3))))`, `${var}` operands and command substitution; `$!`
+  expands to the last background PID and `wait PID` collects its status
+  (finished jobs are no longer reaped before `wait` in non-interactive
+  shells); a single `&` ends a statement so `cmd & p=$!` works; `break` and
+  `continue` work as commands in `&&`/`||` chains inside POSIX loops; here
+  strings (`<<<`) work in `if`/`while` conditions; `source`/`.` accepts
+  positional arguments temporarily, returns 0 for empty files and preserves
+  status; `test -t FD` checks a tty; `1>` and `0<` attached redirections work
+  while fd>2 redirects (`3>file`, `>&3`) fail loudly; spawn-time
+  "command not found"/"permission denied" diagnostics honor
+  `2>/dev/null`, `2>file` and `2>&1`; `bash` `name() { ... }` functions get
+  an actionable hint.
+- **Audit fixes (passes 2–3):** shell double quotes now follow POSIX backslash
+  rules (backslash only escapes `$`, `` ` ``, `"`, `\` and newline, so
+  `grep "foo\|bar"` and Windows paths stay intact); `$(( $(cmd) + 1 ))`
+  command substitutions work in arithmetic; `eval`/`source`/`.` and `shift`
+  preserve exit status; builtin stderr honors `2>`, `2>>`, `2>&1` and combined
+  redirects; `read` treats empty pipeline/redirection input as EOF instead of
+  reading process stdin; `set -u` checks positional parameters and
+  `${1:-default}`/`${10}` work; POSIX `for` loop variables and body assignments
+  persist after the loop like bash; `:` no-op and `shift [N]` builtins added;
+  `command env`/`command sort` with arguments/prefix env run the external
+  binaries; `[[ ... ]]` operands are no longer globbed/word-split so
+  `[[ $x == a* ]]` works with matching files present; expression pipelines can
+  start with literals (`1..4 | map { ... }`).
+- **Audit fixes:** `$((...))` gained `**` exponentiation and no longer
+  confuses `<<` shifts with heredocs; ANSI-C `$'\xHH'` / `$'\NNN'` /
+  `$'\uHHHH'` escapes decode correctly; prefix env assignments now propagate
+  through builtins that spawn commands (`FOO=bar command ...`, `eval`,
+  `source`); `[[ a < b ]]` comparisons no longer parse as redirections;
+  empty captured external output no longer prints a blank line; compound
+  commands accept trailing redirections (`for ...; done > out 2>&1`,
+  `if ...; fi &> log`); nested quotes inside `"${VAR:-"default"}"` work and
+  defaults strip shell quotes; script arguments are supported (`rsh script
+  a b`, `$1`..`$9`, `${10}`, `$#`, `$@`, `$*`, `$0`, and `"$@"` expanding to
+  one argument per positional); `type -t` / `type -p` and keyword reporting
+  implemented; process substitution now reports a clear unsupported hint.
+
 ## 1.3.0 — 2026-12-30
 
 AI-friendly shell compatibility release.

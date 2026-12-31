@@ -85,6 +85,18 @@ pub enum Stmt {
         until: bool,
         span: Span,
     },
+    /// A compound statement with trailing redirections (`for ... done > out`).
+    Redirected {
+        inner: Box<Stmt>,
+        redirs: Vec<Redir>,
+        span: Span,
+    },
+    /// Bash-style `case WORD in pat|pat) ...;; esac`.
+    Case {
+        word: Word,
+        arms: Vec<CaseArm>,
+        span: Span,
+    },
     Return(Option<Expr>),
     Break,
     Continue,
@@ -122,6 +134,15 @@ pub struct CommandItem {
 #[derive(Clone, Debug, Default)]
 pub struct Pipeline {
     pub stages: Vec<Stage>,
+    /// `! cmd`: the pipeline's exit status is inverted.
+    pub negated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CaseArm {
+    pub patterns: Vec<Word>,
+    pub body: Program,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]

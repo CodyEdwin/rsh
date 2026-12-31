@@ -119,6 +119,7 @@ pub fn find_heredocs(text: &str) -> Vec<HeredocHeader> {
     let mut quote: Option<u8> = None;
     let mut escape = false;
     let mut comment = false;
+    let mut paren_depth = 0i32;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -147,11 +148,19 @@ pub fn find_heredocs(text: &str) -> Vec<HeredocHeader> {
             }
             b'\'' | b'"' => quote = Some(b),
             b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => comment = true,
-            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') => {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth -= 1,
+            b'<' if paren_depth <= 0
+                && bytes.get(i + 1) == Some(&b'<')
+                && bytes.get(i + 2) == Some(&b'<') =>
+            {
                 i += 3;
                 continue;
             }
-            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
+            b'<' if paren_depth <= 0
+                && bytes.get(i + 1) == Some(&b'<')
+                && bytes.get(i + 2) != Some(&b'<') =>
+            {
                 if let Some(h) = parse_heredoc_at(text, i) {
                     let end = h.end;
                     out.push(h);
@@ -355,6 +364,13 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
             }
         }
         if let Some(q) = quote {
+            if q == b'"' && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                if let Some(skip) = crate::lang::cmdline::skip_braced_param(bytes, i) {
+                    i = skip;
+                    end = i;
+                    continue;
+                }
+            }
             if escape {
                 escape = false;
             } else if b == b'\\' && q != b'\'' {
@@ -370,11 +386,56 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
         // flushed as one statement.
         if start.is_none() && !b.is_ascii_whitespace() && b != b'#' {
             if let Some(compound_end) = find_compound_end(src, i)? {
-                let t = src[i..compound_end].trim();
+                let mut stmt_end = compound_end;
+                // Include trailing redirections (`fi > out`, `done 2>&1`) up
+                // to the statement separator.
+                let mut j = compound_end;
+                while j < len && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                let starts_redir = j < len
+                    && (bytes[j] == b'>'
+                        || bytes[j] == b'<'
+                        || (bytes[j] == b'&' && bytes.get(j + 1) == Some(&b'>'))
+                        || (bytes[j].is_ascii_digit() && bytes.get(j + 1) == Some(&b'>')));
+                if starts_redir {
+                    let mut k = compound_end;
+                    let mut q: Option<u8> = None;
+                    let mut esc = false;
+                    let mut d = 0i32;
+                    while k < len {
+                        let c = bytes[k];
+                        if let Some(qq) = q {
+                            if esc {
+                                esc = false;
+                            } else if c == b'\\' && qq != b'\'' {
+                                esc = true;
+                            } else if c == qq {
+                                q = None;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        match c {
+                            b'\\' => {
+                                k += 2;
+                                continue;
+                            }
+                            b'\'' | b'"' => q = Some(c),
+                            b'(' | b'[' | b'{' => d += 1,
+                            b')' | b']' | b'}' => d -= 1,
+                            b';' | b'\n' if d <= 0 => break,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    stmt_end = k;
+                }
+                let t = src[i..stmt_end].trim();
                 if !t.is_empty() {
                     out.push(t);
                 }
-                i = compound_end;
+                i = stmt_end;
                 end = 0;
                 continue;
             }
@@ -450,6 +511,22 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
                     flush!(i);
                 }
                 i += 1;
+            }
+            b'&' if depth <= 0 => {
+                if bytes.get(i.wrapping_sub(1)) == Some(&b'>') {
+                    // `2>&1` / `>&2`: fd duplication, not a separator.
+                    i += 1;
+                    end = i;
+                } else if bytes.get(i + 1) == Some(&b'&') || bytes.get(i + 1) == Some(&b'>') {
+                    // `&&` is a command-line connector; `&>` is a redirect.
+                    i += 2;
+                    end = i;
+                } else {
+                    // Single `&` ends the background statement (included in
+                    // the statement) so `cmd & p=$!` parses as two statements.
+                    flush!(i + 1);
+                    i += 1;
+                }
             }
             b'\n' if depth <= 0 => {
                 if !pending.is_empty() {
@@ -533,7 +610,7 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
 }
 // ---------------------------------------------------------------------------
 
-use crate::lang::ast::{Program, Stmt};
+use crate::lang::ast::{CaseArm, Program, Stmt, Word};
 
 struct Found {
     start: usize,
@@ -582,6 +659,10 @@ fn header_has_bash_keyword(src: &str, from: usize, target: &str) -> bool {
             b'\'' | b'"' => {
                 quote = Some(b);
                 i += 1;
+                continue;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') => {
+                i += 3;
                 continue;
             }
             b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
@@ -687,6 +768,7 @@ fn is_bash_opener(src: &str, start: usize) -> bool {
             before_ok && header_has_bash_keyword(src, after, "then")
         }
         "for" | "while" | "until" => header_has_bash_keyword(src, after, "do"),
+        "case" => header_has_bash_keyword(src, after, "in"),
         _ => false,
     }
 }
@@ -738,6 +820,7 @@ fn scan_for(
     let len = bytes.len();
     let mut i = from;
     let mut at_cmd = true;
+    let mut paren_depth = 0i32;
     let mut quote: Option<u8> = None;
     let mut escape = false;
     let mut comment = false;
@@ -815,17 +898,28 @@ fn scan_for(
                 continue;
             }
             b'(' => {
+                paren_depth += 1;
                 at_cmd = true;
                 i += 1;
                 continue;
             }
             b')' => {
-                at_cmd = false;
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    at_cmd = false;
+                } else {
+                    // End of a case pattern: the arm body starts a command.
+                    at_cmd = true;
+                }
                 i += 1;
                 continue;
             }
             b'!' if at_cmd => {
                 i += 1;
+                continue;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') => {
+                i += 3;
                 continue;
             }
             b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
@@ -861,10 +955,16 @@ fn scan_for(
                             }
                             at_cmd = false;
                         }
+                        "case" => {
+                            if header_has_bash_keyword(src, j, "in") {
+                                stack.push("esac");
+                            }
+                            at_cmd = false;
+                        }
                         "then" | "do" | "else" | "elif" => {
                             at_cmd = true;
                         }
-                        "fi" | "done" => {
+                        "fi" | "done" | "esac" => {
                             if stack.last() == Some(&word) {
                                 stack.pop();
                                 if stack.is_empty() && targets.is_empty() {
@@ -911,7 +1011,11 @@ pub fn find_compound_end(src: &str, start: usize) -> Result<Option<usize>, Parse
         return Ok(None);
     }
     let (word, after) = word_at(src, start);
-    let root = if word == "if" { "fi" } else { "done" };
+    let root = match word {
+        "if" => "fi",
+        "case" => "esac",
+        _ => "done",
+    };
     let found = scan_for(src, after, &[], vec![root])?;
     match found {
         Some(f) => Ok(Some(f.end)),
@@ -932,23 +1036,422 @@ pub fn is_compound_statement(src: &str) -> bool {
 /// Parse a complete bash compound statement into native rsh AST nodes.
 pub fn parse_compound(src: &str) -> Result<Stmt, ParseError> {
     let src = src.trim();
-    let (word, after) = word_at(src, 0);
     let span = Span::new(0, src.len());
-    match word {
-        "if" => parse_if(src, after, span),
-        "for" => parse_for(src, after, span),
-        "while" => parse_while(src, after, false, span),
-        "until" => parse_while(src, after, true, span),
-        _ => Err(err(
-            format!("unexpected compound command '{word}'"),
+    // Separate any trailing redirections (`done > out`) from the compound.
+    let core_end = find_compound_end(src, 0)?.unwrap_or(src.len());
+    let core = src[..core_end].trim();
+    let tail = src[core_end..].trim();
+    let (word, after) = word_at(core, 0);
+    let inner = match word {
+        "if" => parse_if(core, after, span)?,
+        "for" => parse_for(core, after, span)?,
+        "while" => parse_while(core, after, false, span)?,
+        "until" => parse_while(core, after, true, span)?,
+        "case" => parse_case(core, after, span)?,
+        _ => {
+            return Err(err(
+                format!("unexpected compound command '{word}'"),
+                span,
+                false,
+            ));
+        }
+    };
+    if tail.is_empty() {
+        Ok(inner)
+    } else {
+        let redirs = crate::lang::cmdline::parse_redirs(tail)?;
+        Ok(Stmt::Redirected {
+            inner: Box::new(inner),
+            redirs,
             span,
-            false,
-        )),
+        })
     }
 }
 
 fn clause_program(src: &str) -> Result<Program, ParseError> {
     crate::lang::parser::parse_program_commands(src.trim())
+}
+
+/// Find the end of a case arm body: either a top-level `;;` or the closing
+/// `esac`. Returns `(body_end, next_index, is_esac)`.
+fn find_case_boundary(src: &str, from: usize) -> Result<(usize, usize, bool), ParseError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = from;
+    let mut at_cmd = true;
+    let mut paren_depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut comment = false;
+    let mut pending: Vec<HeredocHeader> = Vec::new();
+    let mut stack: Vec<&'static str> = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if comment {
+            if b == b'\n' {
+                comment = false;
+                at_cmd = true;
+                if !pending.is_empty() {
+                    let headers = std::mem::take(&mut pending);
+                    i = skip_heredoc_bodies(src, i + 1, &headers);
+                    at_cmd = true;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' && q != b'\'' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+                at_cmd = false;
+                continue;
+            }
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                comment = true;
+                i += 1;
+                continue;
+            }
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+                continue;
+            }
+            b'\n' => {
+                at_cmd = true;
+                if !pending.is_empty() {
+                    let headers = std::mem::take(&mut pending);
+                    i = skip_heredoc_bodies(src, i + 1, &headers);
+                    at_cmd = true;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            b';' => {
+                if bytes.get(i + 1) == Some(&b';') && stack.is_empty() {
+                    if bytes.get(i + 2) == Some(&b'&') {
+                        return Err(err(
+                            "case fallthrough ';;&' is not supported",
+                            Span::new(i, i + 3),
+                            false,
+                        ));
+                    }
+                    return Ok((i, i + 2, false));
+                }
+                if bytes.get(i + 1) == Some(&b'&') && stack.is_empty() {
+                    return Err(err(
+                        "case fallthrough ';&' is not supported",
+                        Span::new(i, i + 2),
+                        false,
+                    ));
+                }
+                at_cmd = true;
+                i += 1;
+                continue;
+            }
+            b'&' | b'|' => {
+                if bytes.get(i + 1) == Some(&b) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                at_cmd = true;
+                continue;
+            }
+            b'(' => {
+                paren_depth += 1;
+                at_cmd = true;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    at_cmd = false;
+                } else {
+                    // End of a case pattern: the arm body starts a command.
+                    at_cmd = true;
+                }
+                i += 1;
+                continue;
+            }
+            b'!' if at_cmd => {
+                i += 1;
+                continue;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') => {
+                i += 3;
+                continue;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
+                if let Some(h) = parse_heredoc_at(src, i) {
+                    i = h.end;
+                    pending.push(h);
+                    at_cmd = false;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let (word, j) = word_at(src, i);
+                if at_cmd {
+                    if stack.is_empty() && word == "esac" {
+                        return Ok((i, j, true));
+                    }
+                    match word {
+                        "if" => {
+                            if header_has_bash_keyword(src, j, "then") {
+                                stack.push("fi");
+                            }
+                            at_cmd = false;
+                        }
+                        "for" | "while" | "until" => {
+                            if header_has_bash_keyword(src, j, "do") {
+                                stack.push("done");
+                            }
+                            at_cmd = false;
+                        }
+                        "case" => {
+                            if header_has_bash_keyword(src, j, "in") {
+                                stack.push("esac");
+                            }
+                            at_cmd = false;
+                        }
+                        "then" | "do" | "else" | "elif" => {
+                            at_cmd = true;
+                        }
+                        "fi" | "done" | "esac" => {
+                            if stack.last() == Some(&word) {
+                                stack.pop();
+                            }
+                            at_cmd = false;
+                        }
+                        _ => at_cmd = false,
+                    }
+                }
+                i = j;
+                continue;
+            }
+            _ => {
+                if at_cmd {
+                    at_cmd = false;
+                }
+                i += 1;
+            }
+        }
+    }
+    Err(err(
+        "unterminated 'case' (missing 'esac')",
+        Span::new(from.min(len), len),
+        true,
+    ))
+}
+
+fn parse_case(src: &str, after: usize, span: Span) -> Result<Stmt, ParseError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = after;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let word_start = i;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' && q != b'\'' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => i += 2,
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if let Some(end) = crate::lang::cmdline::skip_dollar_paren(bytes, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if let Some(end) = crate::lang::cmdline::skip_braced_param(bytes, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b' ' | b'\t' | b'\r' | b'\n' | b';' => break,
+            _ => i += 1,
+        }
+    }
+    let word_raw = src[word_start..i.min(len)].trim();
+    if word_raw.is_empty() {
+        return Err(err(
+            "expected a word after 'case'",
+            Span::new(after.min(len), len),
+            false,
+        ));
+    }
+    let word = Word::new(word_raw, Span::new(word_start, word_start + word_raw.len()));
+    let mut j = i;
+    loop {
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'#') {
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let (kw, after_in) = word_at(src, j);
+    if kw != "in" {
+        return Err(err(
+            "expected 'in' after case word",
+            Span::new(j.min(len), (j + 1).min(len)),
+            false,
+        ));
+    }
+    let mut arms: Vec<CaseArm> = Vec::new();
+    let mut cursor = after_in;
+    loop {
+        loop {
+            while cursor < len && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b';') {
+                cursor += 1;
+            }
+            if bytes.get(cursor) == Some(&b'#') {
+                while cursor < len && bytes[cursor] != b'\n' {
+                    cursor += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if cursor >= len {
+            return Err(err("unterminated 'case' (missing 'esac')", span, true));
+        }
+        let (kw2, _) = word_at(src, cursor);
+        if kw2 == "esac" {
+            return Ok(Stmt::Case { word, arms, span });
+        }
+        if bytes[cursor] == b';' && bytes.get(cursor + 1) == Some(&b';') {
+            return Err(err(
+                "unexpected ';;' in case",
+                Span::new(cursor, (cursor + 2).min(len)),
+                false,
+            ));
+        }
+        if bytes[cursor] == b'(' {
+            cursor += 1;
+        }
+        let mut patterns: Vec<Word> = Vec::new();
+        let mut pstart = cursor;
+        let mut k = cursor;
+        let mut q: Option<u8> = None;
+        let mut esc2 = false;
+        let mut closed = false;
+        while k < len {
+            let b = bytes[k];
+            if let Some(qq) = q {
+                if esc2 {
+                    esc2 = false;
+                } else if b == b'\\' && qq != b'\'' {
+                    esc2 = true;
+                } else if b == qq {
+                    q = None;
+                }
+                k += 1;
+                continue;
+            }
+            match b {
+                b'\\' => {
+                    k += 2;
+                    continue;
+                }
+                b'\'' | b'"' => {
+                    q = Some(b);
+                    k += 1;
+                }
+                b'$' if bytes.get(k + 1) == Some(&b'(') => {
+                    if let Some(end) = crate::lang::cmdline::skip_dollar_paren(bytes, k) {
+                        k = end;
+                    } else {
+                        k += 1;
+                    }
+                }
+                b'$' if bytes.get(k + 1) == Some(&b'{') => {
+                    if let Some(end) = crate::lang::cmdline::skip_braced_param(bytes, k) {
+                        k = end;
+                    } else {
+                        k += 1;
+                    }
+                }
+                b'|' => {
+                    let raw = src[pstart..k].trim();
+                    if raw.is_empty() {
+                        return Err(err("empty case pattern", Span::new(pstart, k), false));
+                    }
+                    patterns.push(Word::new(raw, Span::new(pstart, k)));
+                    k += 1;
+                    pstart = k;
+                }
+                b')' => {
+                    let raw = src[pstart..k].trim();
+                    if raw.is_empty() {
+                        return Err(err("empty case pattern", Span::new(pstart, k), false));
+                    }
+                    patterns.push(Word::new(raw, Span::new(pstart, k)));
+                    k += 1;
+                    closed = true;
+                    break;
+                }
+                _ => k += 1,
+            }
+        }
+        if !closed {
+            return Err(err("case pattern needs ')'", Span::new(cursor, len), true));
+        }
+        let (body_end, next, is_esac) = find_case_boundary(src, k)?;
+        let body = clause_program(&src[k..body_end])?;
+        arms.push(CaseArm {
+            patterns,
+            body,
+            span: Span::new(cursor, body_end),
+        });
+        if is_esac {
+            return Ok(Stmt::Case { word, arms, span });
+        }
+        cursor = next;
+    }
 }
 
 fn parse_if(src: &str, after_if: usize, span: Span) -> Result<Stmt, ParseError> {

@@ -32,7 +32,7 @@ fn dup_fd(fd: i32) -> Result<OwnedFd, RshError> {
     let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if dup < 0 {
         return Err(RshError::new(format!(
-            "cannot save stdout: {}",
+            "cannot save fd {fd}: {}",
             std::io::Error::last_os_error()
         )));
     }
@@ -91,6 +91,47 @@ pub fn capture_stdout<T>(
     text.push_str(&String::from_utf8_lossy(&bytes));
     let value = result?;
     Ok((value, text))
+}
+
+/// Restores stderr when dropped, including on error returns.
+struct StderrGuard {
+    saved: OwnedFd,
+}
+
+impl Drop for StderrGuard {
+    fn drop(&mut self) {
+        let _ = std::io::stderr().flush();
+        // SAFETY: dup2 restores the saved descriptor; both fds are valid.
+        unsafe {
+            libc::dup2(self.saved.as_raw_fd(), libc::STDERR_FILENO);
+        }
+    }
+}
+
+/// Capture process stderr while running `f` (used to honor `2>`/`2>&1` on
+/// builtins, whose diagnostics are written with eprintln!).
+pub fn capture_stderr<T>(f: impl FnOnce() -> T) -> Result<(T, String), RshError> {
+    let _ = std::io::stderr().flush();
+    let saved = dup_fd(libc::STDERR_FILENO)?;
+    let mut mem = create_memfd()?;
+    // SAFETY: redirect fd 2 to the memfd for the duration of the guard.
+    if unsafe { libc::dup2(mem.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+        return Err(RshError::new(format!(
+            "cannot redirect stderr: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let guard = StderrGuard { saved };
+    let result = f();
+    let _ = std::io::stderr().flush();
+    drop(guard);
+
+    mem.seek(SeekFrom::Start(0))
+        .map_err(|e| RshError::new(format!("capture seek: {e}")))?;
+    let mut bytes = Vec::new();
+    mem.read_to_end(&mut bytes)
+        .map_err(|e| RshError::new(format!("capture read: {e}")))?;
+    Ok((result, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 #[cfg(test)]
