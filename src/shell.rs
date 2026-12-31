@@ -20,6 +20,17 @@ pub struct Shell {
     /// Wall-clock seconds of the last executed source (for the prompt).
     pub last_duration: f64,
     pub prompt: PromptConfig,
+    /// `set -e`: abort the current source when a command fails.
+    pub errexit: bool,
+    /// `set -u`: expanding an unset variable is an error.
+    pub nounset: bool,
+    /// `set -o pipefail`: a pipeline's status is its last non-zero stage.
+    pub pipefail: bool,
+    /// Positional parameters (`set -- a b`).
+    pub positional: Vec<String>,
+    /// True when the last command chain ended in a skipped &&/|| branch, which
+    /// bash exempts from `errexit`.
+    pub last_errexit_exempt: bool,
     /// Set by the `exit` builtin; callers stop executing when present.
     pub exit_requested: Option<i32>,
     /// True once interactive rc files have been sourced.
@@ -44,6 +55,11 @@ impl Shell {
             last_status: 0,
             last_duration: 0.0,
             prompt: PromptConfig::default(),
+            errexit: false,
+            nounset: false,
+            pipefail: false,
+            positional: Vec::new(),
+            last_errexit_exempt: false,
             exit_requested: None,
             rc_loaded: false,
             start_time: Instant::now(),

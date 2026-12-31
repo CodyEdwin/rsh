@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::io::{BufRead, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 
 use crate::lang::parser::parse_program;
@@ -10,9 +11,10 @@ use crate::shell::Shell;
 
 /// Command names dispatched as builtins when they appear in command position.
 pub const COMMAND_BUILTINS: &[&str] = &[
-    "alias", "bg", "cd", "disown", "each", "echo", "env", "exit", "export", "fg", "first", "help",
-    "jobs", "json", "last", "len", "map", "open", "print", "prompt", "pwd", "quit", "save", "skip",
-    "sort", "source", "take", "unalias", "unset", "wait", "where",
+    ".", "[", "[[", "alias", "bg", "cd", "command", "disown", "each", "echo", "env", "eval",
+    "exit", "export", "fg", "first", "help", "jobs", "json", "last", "len", "map", "open", "print",
+    "prompt", "pwd", "quit", "read", "save", "set", "skip", "sort", "source", "take", "test",
+    "trap", "type", "unalias", "unset", "wait", "where",
 ];
 
 /// Expression builtins installed as native functions in the global scope.
@@ -707,7 +709,14 @@ pub fn run_builtin(
         }
         "export" => bi_export(env, args),
         "unset" => bi_unset(env, args),
-        "source" => bi_source(shell, env, args),
+        "source" | "." => bi_source(shell, env, args),
+        "set" => bi_set(shell, args),
+        "eval" => bi_eval(shell, env, args),
+        "type" => bi_type(shell, env, args),
+        "command" => bi_command(shell, env, args, &input),
+        "read" => bi_read(shell, args, &input),
+        "trap" => Ok(Value::Nil),
+        "test" | "[" | "[[" => bi_test(shell, name, args),
         "prompt" => {
             match shell.prompt.apply_command(args) {
                 Ok(Some(msg)) => {
@@ -988,6 +997,341 @@ fn bi_source(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, 
     Ok(Value::Nil)
 }
 
+fn bi_set(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            shell.positional = args[i + 1..].to_vec();
+            return Ok(Value::Nil);
+        }
+        let mut chars = arg.chars();
+        let Some(first) = chars.next() else {
+            i += 1;
+            continue;
+        };
+        if first != '-' && first != '+' {
+            // `set a b c` sets positional parameters.
+            shell.positional = args[i..].to_vec();
+            return Ok(Value::Nil);
+        }
+        let enable = first == '-';
+        for c in chars {
+            match c {
+                'e' => shell.errexit = enable,
+                'u' => shell.nounset = enable,
+                'x' | 'E' | 'f' | 'v' => {}
+                'o' => {
+                    i += 1;
+                    let Some(name) = args.get(i) else {
+                        return Err(RshError::new("set: -o needs an option name"));
+                    };
+                    match name.as_str() {
+                        "pipefail" => shell.pipefail = enable,
+                        "errexit" => shell.errexit = enable,
+                        "nounset" => shell.nounset = enable,
+                        "xtrace" | "verbose" | "noglob" => {}
+                        other => {
+                            return Err(RshError::new(format!("set: invalid option '{other}'")));
+                        }
+                    }
+                }
+                other => {
+                    return Err(RshError::new(format!("set: invalid option '-{other}'")));
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(Value::Nil)
+}
+
+fn bi_eval(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
+    let src = args.join(" ");
+    if src.trim().is_empty() {
+        return Ok(Value::Nil);
+    }
+    let program = parse_program(&src)?;
+    shell.run_program_result(&program, env)
+}
+
+/// Describe a command name for `type`, `command -v` and `command -V`.
+struct CommandInfo {
+    /// Short description used by `type` / `command -V`.
+    long: String,
+    /// What `command -v` prints.
+    short: String,
+}
+
+fn lookup_command(shell: &Shell, env: &EnvRef, name: &str) -> Option<CommandInfo> {
+    if let Some(alias) = shell.aliases.get(name) {
+        return Some(CommandInfo {
+            long: format!("alias for '{alias}'"),
+            short: name.to_string(),
+        });
+    }
+    if is_command_builtin(name) {
+        return Some(CommandInfo {
+            long: "a shell builtin".to_string(),
+            short: name.to_string(),
+        });
+    }
+    // Only user-defined functions count here; expression builtins (ls, cat,
+    // read...) share names with external commands and are not shell functions.
+    if let Some(Value::Function(func)) = env.borrow().get(name) {
+        if matches!(func.callable, Callable::User { .. }) {
+            return Some(CommandInfo {
+                long: "a shell function".to_string(),
+                short: name.to_string(),
+            });
+        }
+    }
+    match crate::exec::resolve_executable(name) {
+        crate::exec::ExecResolution::Found(path) => Some(CommandInfo {
+            long: path.display().to_string(),
+            short: path.display().to_string(),
+        }),
+        _ => None,
+    }
+}
+
+fn bi_type(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
+    let mut status = 0;
+    for name in args {
+        match lookup_command(shell, env, name) {
+            Some(info) => shell.emit(&format!("{name} is {}\n", info.long)),
+            None => {
+                eprintln!("type: {name}: not found");
+                status = 1;
+            }
+        }
+    }
+    shell.last_status = status;
+    Ok(Value::Nil)
+}
+
+fn bi_command(
+    shell: &mut Shell,
+    env: &EnvRef,
+    args: &[String],
+    input: &Option<Value>,
+) -> Result<Value, RshError> {
+    // `command -v name...` / `command -V name...`: query without running.
+    if let Some(first) = args.first() {
+        if first == "-v" || first == "-V" {
+            let verbose = first == "-V";
+            let mut status = 0;
+            for name in &args[1..] {
+                match lookup_command(shell, env, name) {
+                    Some(info) => {
+                        if verbose {
+                            shell.emit(&format!("{name} is {}\n", info.long));
+                        } else {
+                            shell.emit(&format!("{}\n", info.short));
+                        }
+                    }
+                    None => status = 1,
+                }
+            }
+            shell.last_status = status;
+            return Ok(Value::Nil);
+        }
+    }
+    if args.is_empty() {
+        return Ok(Value::Nil);
+    }
+    let name = &args[0];
+    let rest = &args[1..];
+    if is_command_builtin(name) {
+        let value = run_builtin(shell, env, name, rest, &[], input.clone())?;
+        return Ok(value);
+    }
+    match crate::exec::resolve_executable(name) {
+        crate::exec::ExecResolution::Found(path) => {
+            use std::process::Stdio;
+            let mut cmd = std::process::Command::new(&path);
+            cmd.arg0(name)
+                .args(rest)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let stdin_text = input.as_ref().map(|v| {
+                let mut text = v.to_text();
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text
+            });
+            if stdin_text.is_some() {
+                cmd.stdin(Stdio::piped());
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| RshError::new(format!("command: {name}: {e}")))?;
+            // Feed pipeline input from a helper thread so a child that writes
+            // a lot before reading stdin cannot deadlock us.
+            let writer = match (child.stdin.take(), stdin_text) {
+                (Some(mut stdin), Some(text)) => Some(std::thread::spawn(move || {
+                    let _ = stdin.write_all(text.as_bytes());
+                    let _ = stdin.flush();
+                })),
+                _ => None,
+            };
+            let output = child
+                .wait_with_output()
+                .map_err(|e| RshError::new(format!("command: {name}: {e}")))?;
+            if let Some(handle) = writer {
+                let _ = handle.join();
+            }
+            // Route output through the shell's capture buffer so redirections
+            // (`command ls > out`) and value pipelines (`command ls | grep`)
+            // see it, unlike a raw inherited-stdio spawn.
+            shell.emit(&String::from_utf8_lossy(&output.stdout));
+            let err_text = String::from_utf8_lossy(&output.stderr);
+            if !err_text.is_empty() {
+                eprint!("{err_text}");
+            }
+            shell.last_status = output.status.code().unwrap_or(1);
+            Ok(Value::Nil)
+        }
+        crate::exec::ExecResolution::NotExecutable(p) => {
+            eprintln!("rsh: permission denied: {}", p.display());
+            shell.last_status = 126;
+            Ok(Value::Nil)
+        }
+        crate::exec::ExecResolution::NotFound => {
+            crate::exec::command_not_found(name);
+            shell.last_status = 127;
+            Ok(Value::Nil)
+        }
+    }
+}
+
+fn bi_read(shell: &mut Shell, args: &[String], input: &Option<Value>) -> Result<Value, RshError> {
+    let mut names: Vec<String> = Vec::new();
+    let mut raw = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-r" => raw = true,
+            "-p" => i += 1, // prompt text, ignored in non-interactive use
+            s if s.starts_with('-') && s.len() > 1 => {
+                // Accept combined short flags such as -rs.
+                for c in s[1..].chars() {
+                    match c {
+                        'r' => raw = true,
+                        's' => {}
+                        other => {
+                            return Err(RshError::new(format!("read: invalid option '-{other}'")));
+                        }
+                    }
+                }
+            }
+            other => names.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if names.is_empty() {
+        names.push("REPLY".to_string());
+    }
+    let mut line: Option<String> = match input {
+        Some(Value::List(items)) => items.first().map(|v| v.to_text()),
+        Some(Value::Str(s)) => Some(s.clone()),
+        _ => None,
+    };
+    if line.is_none() {
+        let mut buf = String::new();
+        let stdin = std::io::stdin();
+        let n = std::io::BufRead::read_line(&mut stdin.lock(), &mut buf)
+            .map_err(|e| RshError::new(format!("read: {e}")))?;
+        if n > 0 {
+            line = Some(buf);
+        }
+    }
+    let Some(mut text) = line else {
+        shell.last_status = 1;
+        return Ok(Value::Nil);
+    };
+    while text.ends_with('\n') || text.ends_with('\r') {
+        text.pop();
+    }
+    if !raw {
+        // Strip backslashes used to escape the next character.
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        text = out;
+    }
+    let trimmed = text.trim();
+    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    if names.len() == 1 {
+        shell
+            .env
+            .borrow_mut()
+            .define(names[0].clone(), Value::Str(trimmed.to_string()));
+    } else {
+        for (idx, name) in names.iter().enumerate() {
+            let value = if idx + 1 == names.len() {
+                fields.get(idx..).map(|f| f.join(" ")).unwrap_or_default()
+            } else {
+                fields.get(idx).map(|s| s.to_string()).unwrap_or_default()
+            };
+            shell
+                .env
+                .borrow_mut()
+                .define(name.clone(), Value::Str(value));
+        }
+    }
+    shell.last_status = 0;
+    Ok(Value::Nil)
+}
+
+fn bi_test(shell: &mut Shell, name: &str, args: &[String]) -> Result<Value, RshError> {
+    let mut words = args;
+    match name {
+        "[" => {
+            if words.last().map(String::as_str) == Some("]") {
+                words = &words[..words.len() - 1];
+            } else {
+                eprintln!("rsh: [: missing ']'");
+                shell.last_status = 2;
+                return Ok(Value::Nil);
+            }
+        }
+        "[[" => {
+            if words.last().map(String::as_str) == Some("]]") {
+                words = &words[..words.len() - 1];
+            } else {
+                eprintln!("rsh: [[: missing ']]'");
+                shell.last_status = 2;
+                return Ok(Value::Nil);
+            }
+        }
+        _ => {}
+    }
+    let result = if name == "[[" {
+        crate::lang::test::eval_bash(words)
+    } else {
+        crate::lang::test::eval(words)
+    };
+    match result {
+        Ok(true) => shell.last_status = 0,
+        Ok(false) => shell.last_status = 1,
+        Err(msg) => {
+            eprintln!("rsh: {name}: {msg}");
+            shell.last_status = 2;
+        }
+    }
+    Ok(Value::Nil)
+}
+
 pub const HELP_TEXT: &str = "\
 rsh quick reference
   let x = 1 + 2                bind a value
@@ -997,8 +1341,12 @@ rsh quick reference
   ls | where { |f| f == \"etc\" } | sort
   cat file | each { |line| print(line) }
   \"interpolate {x} and $HOME\"
-  ^command   force external      > file / >> file / < file / 2> file
+  ^command   force external      > file / >> file / < file / 2> file / 2>&1
   a && b || c                    conditionals       cmd &  background job
+  $(cmd) `cmd` $((1+2))          substitution and arithmetic
+  if ...; then ...; fi           for x in ...; do ...; done
+  FOO=bar cmd                    prefix environment        [[ -f x && -d y ]]
+  command -v NAME / type NAME / set -e / set -o pipefail / eval / read
   jobs / fg / bg / wait / disown job control
 Prompt:
   prompt segments status user path git

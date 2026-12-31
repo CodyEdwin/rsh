@@ -14,7 +14,12 @@ fn stage_is_expression(seg: &str) -> bool {
         return false;
     };
     match first {
-        b'(' | b'[' | b'{' => return true,
+        b'[' => {
+            return !bytes
+                .get(1)
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'[' || *b == b']');
+        }
+        b'(' | b'{' => return true,
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {}
         _ => return false,
     }
@@ -40,6 +45,10 @@ fn err(message: impl Into<String>, span: Span, incomplete: bool) -> ParseError {
 
 /// Parse one command-line statement (everything after top-level `;` splitting).
 pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
+    let (head, heredocs) = crate::lang::posix::extract_heredocs(src)?;
+    let mut heredocs: std::collections::VecDeque<crate::lang::posix::Heredoc> =
+        heredocs.into_iter().collect();
+    let src = head;
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut items: Vec<CommandItem> = Vec::new();
@@ -50,6 +59,7 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
     let mut quote: Option<u8> = None;
     let mut escape = false;
     let mut comment = false;
+    let mut in_double_bracket = false;
     let mut depth = 0i32;
     let mut i = 0usize;
 
@@ -63,7 +73,7 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
                     true,
                 ));
             }
-            stages.push(parse_stage(seg)?);
+            stages.push(parse_stage(seg, &mut heredocs)?);
         }};
     }
     macro_rules! finish_item {
@@ -90,6 +100,28 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
             continue;
         }
         if let Some(q) = quote {
+            if q == b'"' && !escape && b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                if let Some(end) = skip_dollar_paren(bytes, i) {
+                    i = end;
+                    continue;
+                }
+                return Err(err(
+                    "unclosed $(...) command substitution",
+                    Span::new(i, len),
+                    true,
+                ));
+            }
+            if q == b'"' && !escape && b == b'`' {
+                if let Some(end) = skip_backtick(bytes, i) {
+                    i = end;
+                    continue;
+                }
+                return Err(err(
+                    "unclosed `...` command substitution",
+                    Span::new(i, len),
+                    true,
+                ));
+            }
             if escape {
                 escape = false;
             } else if b == b'\\' {
@@ -100,9 +132,42 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
             i += 1;
             continue;
         }
+        if in_double_bracket {
+            // `[[ ... ]]` is one command: &&, ||, ;, | inside are test
+            // operators, not shell separators.
+            if b == b']' && bytes.get(i + 1) == Some(&b']') {
+                in_double_bracket = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         match b {
             b'\\' => {
                 i += 2;
+            }
+            b'`' => {
+                if let Some(end) = skip_backtick(bytes, i) {
+                    i = end;
+                } else {
+                    return Err(err(
+                        "unclosed `...` command substitution",
+                        Span::new(i, len),
+                        true,
+                    ));
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if let Some(end) = skip_dollar_paren(bytes, i) {
+                    i = end;
+                } else {
+                    return Err(err(
+                        "unclosed $(...) command substitution",
+                        Span::new(i, len),
+                        true,
+                    ));
+                }
             }
             b'\'' | b'"' => {
                 quote = Some(b);
@@ -111,6 +176,12 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
             b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
                 comment = true;
                 i += 1;
+            }
+            b'[' if bytes.get(i + 1) == Some(&b'[')
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace()) =>
+            {
+                in_double_bracket = true;
+                i += 2;
             }
             b'{' | b'(' | b'[' => {
                 depth += 1;
@@ -135,6 +206,14 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
                     last_sep_op = true;
                     i += 1;
                 }
+            }
+            b'>' if bytes.get(i + 1) == Some(&b'&') => {
+                // `2>&1` / `>&2`: the `&` is not a background separator.
+                i += 2;
+            }
+            b'&' if depth <= 0 && bytes.get(i + 1) == Some(&b'>') => {
+                // `&> file` / `&>> file`: combined stdout+stderr redirect.
+                i += 2;
             }
             b'&' if depth <= 0 => {
                 if bytes.get(i + 1) == Some(&b'&') {
@@ -182,14 +261,17 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
             return Err(err("empty command", Span::new(0, len), false));
         }
     } else {
-        stages.push(parse_stage(tail)?);
+        stages.push(parse_stage(tail, &mut heredocs)?);
         finish_item!(false);
     }
 
     Ok(CommandLine { items })
 }
 
-fn parse_stage(seg: &str) -> Result<Stage, ParseError> {
+fn parse_stage(
+    seg: &str,
+    heredocs: &mut std::collections::VecDeque<crate::lang::posix::Heredoc>,
+) -> Result<Stage, ParseError> {
     if stage_is_expression(seg) {
         return Ok(Stage::Expr(parse_expression(seg)?));
     }
@@ -202,10 +284,32 @@ fn parse_stage(seg: &str) -> Result<Stage, ParseError> {
             Piece::Word(w) => words.push(w),
             Piece::Redir(kind) => {
                 let start = seg.len();
+                if kind == RedirKind::Heredoc {
+                    let body = heredocs.pop_front().ok_or_else(|| {
+                        err(
+                            "heredoc body expected after a newline",
+                            Span::new(seg.len(), seg.len()),
+                            true,
+                        )
+                    })?;
+                    redirs.push(Redir {
+                        kind,
+                        target: Word::new("", Span::new(0, 0)),
+                        heredoc: Some(HeredocBody {
+                            text: body.body,
+                            quoted: body.quoted,
+                        }),
+                        span: Span::new(0, start),
+                    });
+                    // The delimiter word is syntax, not an argument.
+                    let _delimiter = iter.next();
+                    continue;
+                }
                 match iter.next() {
                     Some(Piece::Word(target)) => redirs.push(Redir {
                         kind,
                         target,
+                        heredoc: None,
                         span: Span::new(0, start),
                     }),
                     Some(Piece::Redir(_)) | None => {
@@ -236,12 +340,96 @@ fn parse_stage(seg: &str) -> Result<Stage, ParseError> {
     }))
 }
 
+/// Index just past the `)` matching the `$(` at `start`, or `None` when
+/// unterminated. Honors quotes, escapes and nested `$(...)` / `(...)`.
+fn skip_dollar_paren(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut j = start + 2;
+    let mut depth = 1i32;
+    let mut quote: Option<u8> = None;
+    while j < len {
+        let c = bytes[j];
+        if let Some(q) = quote {
+            if c == b'\\' && q == b'"' {
+                j += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            j += 1;
+            continue;
+        }
+        match c {
+            b'\\' => {
+                j += 2;
+                continue;
+            }
+            b'\'' | b'"' => quote = Some(c),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Index just past the closing backtick for the one at `start`.
+fn skip_backtick(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'`' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Parse a statement into command words only (used for `for x in words`).
+pub fn parse_words(src: &str) -> Result<Vec<Word>, ParseError> {
+    let pieces = tokenize_stage(src)?;
+    Ok(pieces
+        .into_iter()
+        .filter_map(|p| match p {
+            Piece::Word(w) => Some(w),
+            Piece::Redir(_) => None,
+        })
+        .collect())
+}
+
 fn redir_at(seg: &str, i: usize) -> Option<(RedirKind, usize)> {
     let rest = &seg[i..];
-    if rest.starts_with("2>>") {
+    if rest.starts_with("2>&") {
+        Some((RedirKind::FdDup(2), 3))
+    } else if rest.starts_with("1>&") {
+        Some((RedirKind::FdDup(1), 3))
+    } else if rest.starts_with("&>>") {
+        Some((RedirKind::AppendBoth, 3))
+    } else if rest.starts_with("&>") {
+        Some((RedirKind::WriteBoth, 2))
+    } else if rest.starts_with(">&") {
+        Some((RedirKind::FdDup(1), 2))
+    } else if rest.starts_with("2>>") {
         Some((RedirKind::StderrAppend, 3))
     } else if rest.starts_with("2>") {
         Some((RedirKind::StderrWrite, 2))
+    } else if rest.starts_with("<<<") {
+        Some((RedirKind::HereString, 3))
+    } else if rest.starts_with("<<-") {
+        Some((RedirKind::Heredoc, 3))
+    } else if rest.starts_with("<<") {
+        Some((RedirKind::Heredoc, 2))
     } else if rest.starts_with(">>") {
         Some((RedirKind::Append, 2))
     } else if rest.starts_with('>') {
@@ -286,6 +474,32 @@ fn tokenize_stage(seg: &str) -> Result<Vec<Piece>, ParseError> {
         while i < len {
             let b = bytes[i];
             if let Some(q) = quote {
+                if q == b'"' && b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                    match skip_dollar_paren(bytes, i) {
+                        Some(end) => i = end,
+                        None => {
+                            return Err(err(
+                                "unclosed $(...) command substitution",
+                                Span::new(i, len),
+                                true,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if q == b'"' && b == b'`' {
+                    match skip_backtick(bytes, i) {
+                        Some(end) => i = end,
+                        None => {
+                            return Err(err(
+                                "unclosed `...` command substitution",
+                                Span::new(i, len),
+                                true,
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 if b == b'\\' {
                     i = (i + 2).min(len);
                 } else if b == q {
@@ -306,6 +520,78 @@ fn tokenize_stage(seg: &str) -> Result<Vec<Piece>, ParseError> {
                     i += 1;
                 }
                 b'>' | b'<' => break,
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    // Keep `${...}` (which may contain spaces) inside one word.
+                    let mut j = i + 2;
+                    while j < len && bytes[j] != b'}' {
+                        j += 1;
+                    }
+                    if j >= len {
+                        return Err(err("unclosed ${...}", Span::new(i, len), true));
+                    }
+                    i = j + 1;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                    // Keep `$(...)` (including its spaces) inside one word.
+                    let mut j = i + 2;
+                    let mut depth = 1i32;
+                    let mut q: Option<u8> = None;
+                    while j < len && depth > 0 {
+                        let c = bytes[j];
+                        if let Some(qq) = q {
+                            if c == b'\\' && qq == b'"' {
+                                j += 2;
+                                continue;
+                            }
+                            if c == qq {
+                                q = None;
+                            }
+                        } else {
+                            match c {
+                                b'\\' => {
+                                    j += 2;
+                                    continue;
+                                }
+                                b'\'' | b'"' => q = Some(c),
+                                b'(' => depth += 1,
+                                b')' => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        j += 1;
+                    }
+                    if depth != 0 {
+                        return Err(err(
+                            "unclosed $(...) command substitution",
+                            Span::new(i, len),
+                            true,
+                        ));
+                    }
+                    i = j;
+                }
+                b'`' => {
+                    // Keep a backtick substitution inside one word.
+                    let mut j = i + 1;
+                    while j < len {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'`' {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j > len || bytes.get(j - 1) != Some(&b'`') {
+                        return Err(err(
+                            "unclosed `...` command substitution",
+                            Span::new(i, len),
+                            true,
+                        ));
+                    }
+                    i = j;
+                }
                 b'{' if i == start => match find_matching_brace(seg, i) {
                     Some(close) => i = close + 1,
                     None => {

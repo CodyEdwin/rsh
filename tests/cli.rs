@@ -587,6 +587,437 @@ fn login_shell_imports_profile_environment_without_breaking_failures() {
 }
 
 #[test]
+fn command_substitution_backticks_and_arithmetic() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(dir.path(), r#"echo $(echo hi)"#);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "hi\n");
+
+    let o = run_c(dir.path(), r#"echo `echo backtick`"#);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "backtick\n");
+
+    let o = run_c(dir.path(), r#"echo "$(printf 'a  b')""#);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "a  b\n");
+
+    // Unquoted substitution word-splits; quoted stays a single argument.
+    let o = run_c(dir.path(), r#"printf '[%s]' $(printf 'a b c')"#);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[a][b][c]");
+    let o = run_c(dir.path(), r#"printf '[%s]' "$(printf 'a b c')""#);
+    assert_eq!(stdout(&o), "[a b c]");
+
+    let o = run_c(
+        dir.path(),
+        r#"echo $((2 + 3 * 4)) "n=$((1+2))" $(echo $(echo nested))"#,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "14 n=3 nested\n");
+
+    let o = run_c(dir.path(), r#"echo "pre$(echo "x y")post""#);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "prex ypost\n");
+
+    // Substitution captures external commands too and sees their exit codes.
+    let o = run_c(dir.path(), r#"echo "[$(printf out; exit 3)]" "$?""#);
+    assert_eq!(stdout(&o), "[out] 3\n");
+
+    // Malformed forms fail loudly instead of running with literal text.
+    let o = run_c(dir.path(), r#"echo $(echo"#);
+    assert!(!o.status.success());
+    let o = run_c(dir.path(), r#"echo `echo"#);
+    assert!(!o.status.success());
+    let o = run_c(dir.path(), r#"echo $((1/0))"#);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("division"), "{}", stderr(&o));
+}
+
+#[test]
+fn descriptor_duplication_and_combined_redirects() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(dir.path(), "sh -c 'echo out; echo err >&2' 2>&1");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "out\nerr\n");
+
+    // `2>&1 |` sends stderr into the pipe as well.
+    let o = run_c(
+        dir.path(),
+        "sh -c 'echo e1 >&2' 2>&1 | tr a-z A-Z; sh -c 'echo err >&2' 2>&1 > out.txt; cat out.txt",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).starts_with("E1\n"), "{}", stdout(&o));
+
+    // Ordering matters: `>f 2>&1` puts both in f; `2>&1 >f` leaves stderr on
+    // the inherited descriptor.
+    let o = run_c(
+        dir.path(),
+        "sh -c 'echo out; echo err >&2' > both.txt 2>&1; grep -c . both.txt",
+    );
+    assert_eq!(stdout(&o).trim(), "2");
+    let o = run_c(
+        dir.path(),
+        "sh -c 'echo out; echo err >&2' 2>&1 > only.txt; echo '---'; cat only.txt",
+    );
+    assert!(stdout(&o).starts_with("err\n---\nout\n"), "{}", stdout(&o));
+    assert!(stderr(&o).is_empty(), "{}", stderr(&o));
+    assert!(dir.path().join("both.txt").exists());
+
+    // `&>` and `&>>` capture both streams.
+    let o = run_c(
+        dir.path(),
+        "sh -c 'echo a; echo b >&2' &> comb.txt; sh -c 'echo c; echo d >&2' &>> comb.txt; cat comb.txt",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "a\nb\nc\nd\n");
+
+    // Builtin stdout to stderr and the reverse, no external command needed.
+    let o = run_c(dir.path(), "echo toerr >&2");
+    assert_eq!(stdout(&o), "");
+    assert_eq!(stderr(&o), "toerr\n");
+
+    // `2>/dev/null` still discards only stderr.
+    let o = run_c(dir.path(), "ls /etc/hostname /nope 2>/dev/null; echo done");
+    assert_eq!(stdout(&o), "/etc/hostname\ndone\n");
+}
+
+#[test]
+fn heredocs_and_here_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(dir.path(), "cat <<EOF\nhello world\nEOF");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "hello world\n");
+
+    // Unquoted heredocs expand variables and substitutions; quoted ones do not.
+    let o = run_c(
+        dir.path(),
+        "x=42; cat <<EOF\nvalue=$x $(echo sub) $((1+2))\nEOF",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "value=42 sub 3\n");
+    let o = run_c(dir.path(), "x=42; cat <<'EOF'\nraw=$x $(echo no)\nEOF");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "raw=$x $(echo no)\n");
+    // Braces are untouched by unquoted heredoc expansion; a backslash before
+    // a brace stays literal like bash.
+    let o = run_c(
+        dir.path(),
+        r#"cat <<EOF
+{"a": 1} \{x}
+EOF"#,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "{\"a\": 1} \\{x}\n");
+
+    // `<<-` strips leading tabs from body and terminator.
+    let o = run_c(dir.path(), "cat <<-EOF\n\ttabbed\n\tEOF");
+    assert_eq!(stdout(&o), "tabbed\n");
+
+    // Heredocs feed stdin to external programs and to shell scripts.
+    let o = run_c(dir.path(), "python3 - <<'PY'\nprint(6 * 7)\nPY");
+    if o.status.success() {
+        assert_eq!(stdout(&o), "42\n");
+    } else {
+        // python3 missing: fall back to no assert on interpreter availability.
+        assert!(
+            stderr(&o).to_lowercase().contains("python3"),
+            "{}",
+            stderr(&o)
+        );
+    }
+    let o = run_c(dir.path(), "tr a-z A-Z <<< 'hi there'");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "HI THERE\n");
+
+    // Statements after a heredoc command still run.
+    let o = run_c(dir.path(), "cat <<EOF\none\nEOF\necho after");
+    assert_eq!(stdout(&o), "one\nafter\n");
+
+    // Missing terminator is an error, not a hang.
+    let o = run_c(dir.path(), "cat <<EOF\nunterminated");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("heredoc"), "{}", stderr(&o));
+}
+
+#[test]
+fn prefix_env_assignments() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(dir.path(), r#"FOO=bar sh -c 'echo $FOO'"#);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "bar\n");
+
+    // Values may be quoted or expanded, and multiple prefixes apply in order.
+    let o = run_c(
+        dir.path(),
+        r#"FOO="a b" BAR=$HOME sh -c 'echo "$FOO:$BAR"'"#,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let home = std::env::var("HOME").unwrap_or_default();
+    assert_eq!(stdout(&o).trim(), format!("a b:{home}"));
+
+    // `FOO=bar env` uses the external env so the variable is visible.
+    let o = run_c(dir.path(), "FOO=bar env | grep '^FOO='");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "FOO=bar\n");
+
+    // Prefix assignments do not leak into the shell.
+    let o = run_c(dir.path(), "FOO=bar sh -c 'echo in'; echo \"after:$FOO\"");
+    assert_eq!(stdout(&o), "in\nafter:\n");
+
+    // Works in pipelines too.
+    let o = run_c(dir.path(), "FOO=bar sh -c 'echo $FOO' | tr a-z A-Z");
+    assert_eq!(stdout(&o), "BAR\n");
+}
+
+#[test]
+fn posix_builtins_and_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(
+        dir.path(),
+        "command -v sh; command -v notacommand; echo status=$?",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.starts_with('/'), "{}", out);
+    assert!(out.ends_with("status=1\n"), "{}", out);
+
+    let o = run_c(dir.path(), "type echo");
+    assert!(stdout(&o).contains("builtin"), "{}", stdout(&o));
+    let o = run_c(dir.path(), "type notacommand; echo status=$?");
+    assert!(stdout(&o).contains("status=1"));
+    assert!(stderr(&o).contains("not found"));
+
+    let o = run_c(dir.path(), "command echo via-command");
+    assert_eq!(stdout(&o), "via-command\n");
+
+    // `command NAME` exercises external execution and must honor shell
+    // redirections and value pipelines.
+    let o = run_c(
+        dir.path(),
+        "command printf 'a\\nb\\n' | grep b; command printf 'saved' > cmd_out.txt; cat cmd_out.txt",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "b\nsaved");
+    let o = run_c(dir.path(), "echo piped | command tr a-z A-Z");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "PIPED\n");
+
+    let o = run_c(dir.path(), r#"x=5; eval 'echo $x'; eval "echo $((x + 1))""#);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "5\n6\n");
+
+    let script = dir.path().join("vars.sh");
+    std::fs::write(&script, "ID=from-script\nGREETING=hello\n").unwrap();
+    let o = run_c(dir.path(), ". vars.sh; echo \"$ID $GREETING\"");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "from-script hello\n");
+
+    let o = run_c(dir.path(), "echo hi | read x; echo x=$x");
+    assert_eq!(stdout(&o), "x=hi\n");
+    let o = run_c(dir.path(), "read a b <<< 'one two three'; echo \"$a|$b\"");
+    assert_eq!(stdout(&o), "one|two three\n");
+
+    let o = run_c(dir.path(), "trap 'echo bye' EXIT; echo hi");
+    assert!(o.status.success());
+    assert_eq!(stdout(&o), "hi\n");
+
+    // `set -e` stops on failure, but not for tested conditions.
+    let o = run_c(dir.path(), "set -e; false; echo after");
+    assert_eq!(code(&o), 1);
+    assert_eq!(stdout(&o), "");
+    let o = run_c(dir.path(), "set -e; false || echo recovered; echo after");
+    assert_eq!(code(&o), 0);
+    assert_eq!(stdout(&o), "recovered\nafter\n");
+    let o = run_c(dir.path(), "set -e; false && echo no; echo after");
+    assert_eq!(code(&o), 0);
+    assert_eq!(stdout(&o), "after\n");
+
+    // `set -u` makes unset variables fatal in non-interactive mode.
+    let o = run_c(dir.path(), "set -u; echo $NO_SUCH_VAR_XYZ; echo after");
+    assert_ne!(code(&o), 0);
+    assert_eq!(stdout(&o), "");
+    assert!(stderr(&o).contains("undefined variable"));
+    let o = run_c(dir.path(), "set +u; echo [$NO_SUCH_VAR_XYZ]");
+    assert_eq!(stdout(&o), "[]\n");
+
+    // `pipefail` reports the last failing stage.
+    let o = run_c(dir.path(), "false | true; echo $?");
+    assert_eq!(stdout(&o), "0\n");
+    let o = run_c(dir.path(), "set -o pipefail; false | true; echo $?");
+    assert_eq!(stdout(&o), "1\n");
+    let o = run_c(dir.path(), "set -o pipefail; true | false | true; echo $?");
+    assert_eq!(stdout(&o), "1\n");
+    let o = run_c(dir.path(), "set +o pipefail; false | true; echo $?");
+    assert_eq!(stdout(&o), "0\n");
+
+    // test / [ / [[ expressions.
+    let o = run_c(
+        dir.path(),
+        "test -f /etc/hosts && echo t; [ -d /tmp ] && echo b; [[ -f /etc/hosts && -d /tmp ]] && echo d; [[ ! -f /nope ]] && echo n",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "t\nb\nd\nn\n");
+    let o = run_c(
+        dir.path(),
+        "[[ abc == a* ]] && echo pattern; [[ 3 -gt 2 && 2 -le 2 ]] && echo ints; [ 1 -eq 2 ]; echo ne=$?",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "pattern\nints\nne=1\n");
+    let o = run_c(dir.path(), "[ -f /etc/hosts");
+    assert!(!o.status.success());
+    assert!(!stderr(&o).is_empty());
+}
+
+#[test]
+fn posix_compound_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(
+        dir.path(),
+        "if [ -f /etc/hosts ]; then echo yes; else echo no; fi",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "yes\n");
+    let o = run_c(
+        dir.path(),
+        "if [ -f /nope ]; then echo yes; else echo no; fi",
+    );
+    assert_eq!(stdout(&o), "no\n");
+
+    let o = run_c(
+        dir.path(),
+        r#"x=3; if [ "$x" -gt 3 ]; then echo big; elif [ "$x" -eq 3 ]; then echo three; else echo small; fi"#,
+    );
+    assert_eq!(stdout(&o), "three\n");
+
+    let o = run_c(
+        dir.path(),
+        "if [[ -f /etc/hosts && -d /tmp ]]; then echo both; fi",
+    );
+    assert_eq!(stdout(&o), "both\n");
+
+    let o = run_c(dir.path(), "for x in a b c; do echo \"x=$x\"; done");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "x=a\nx=b\nx=c\n");
+
+    let o = run_c(
+        dir.path(),
+        r#"for i in 1 2 3; do if [ "$i" = 2 ]; then echo two; else echo "n=$i"; fi; done"#,
+    );
+    assert_eq!(stdout(&o), "n=1\ntwo\nn=3\n");
+
+    let o = run_c(
+        dir.path(),
+        r#"i=0; while [ "$i" -lt 3 ]; do echo "i=$i"; i=$((i + 1)); done"#,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "i=0\ni=1\ni=2\n");
+
+    let o = run_c(
+        dir.path(),
+        r#"i=0; until [ "$i" -ge 2 ]; do echo "u=$i"; i=$((i + 1)); done"#,
+    );
+    assert_eq!(stdout(&o), "u=0\nu=1\n");
+
+    let o = run_c(
+        dir.path(),
+        r#"i=0; while true; do i=$((i+1)); if [ "$i" -ge 3 ]; then break; fi; done; echo "i=$i""#,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "i=3\n");
+
+    // Nested loops.
+    let o = run_c(
+        dir.path(),
+        r#"for x in a b; do for y in 1 2; do echo "$x$y"; done; done"#,
+    );
+    assert_eq!(stdout(&o), "a1\na2\nb1\nb2\n");
+
+    // Multiline forms with the keyword on the next line.
+    let o = run_c(
+        dir.path(),
+        "if [ -f /etc/hosts ]\nthen\n  echo multiline\nfi",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "multiline\n");
+    let o = run_c(dir.path(), "for x in a b\ndo\n  echo \"$x\"\ndone");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "a\nb\n");
+
+    // Heredoc in the condition.
+    let o = run_c(
+        dir.path(),
+        "if cat <<EOF | grep -q hi\nhi there\nEOF\nthen echo found; fi",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "found\n");
+
+    // `set -e` does not fire inside an if condition.
+    let o = run_c(
+        dir.path(),
+        "set -e; if false; then echo no; fi; echo survived",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "survived\n");
+
+    // Unterminated compound is a real error.
+    let o = run_c(dir.path(), "if true; then echo hi");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("unterminated"), "{}", stderr(&o));
+}
+
+#[test]
+fn literal_braces_parameter_expansion_and_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    // Bare `{}` is a literal argument, not an rsh block.
+    let o = run_c(dir.path(), "echo {}");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "{}\n");
+    let o = run_c(dir.path(), "echo abc | xargs -I{} echo pre-{}-post");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "pre-abc-post\n");
+    let o = run_c(
+        dir.path(),
+        r#"find /etc -maxdepth 1 -name hosts -exec echo FOUND {} \;"#,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("FOUND /etc/hosts"), "{}", stdout(&o));
+
+    // Parameter expansion forms.
+    let o = run_c(
+        dir.path(),
+        r#"echo ${UNSET:-fallback}; x=set; echo ${x:-fallback} ${x:+alt} [${UNSET:+alt}]; x=abc; echo ${#x}"#,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "fallback\nset alt []\n3\n");
+    let o = run_c(dir.path(), "echo ${UNSET:=assigned}; echo $UNSET");
+    assert_eq!(stdout(&o), "assigned\nassigned\n");
+    let o = run_c(dir.path(), "echo ${UNSET:?must be set}");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("must be set"), "{}", stderr(&o));
+    let o = run_c(dir.path(), "echo ${x/foo/bar}");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("unsupported parameter expansion"));
+
+    // ANSI-C quoting.
+    let o = run_c(dir.path(), r#"echo $'a\nb\tc'"#);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "a\nb\tc\n");
+
+    // Actionable errors for unsupported bash syntax.
+    let o = run_c(dir.path(), "case x in a) echo a;; esac");
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).to_lowercase().contains("not supported"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stderr(&o).contains("bash -c"), "{}", stderr(&o));
+    let o = run_c(dir.path(), "local x=1");
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("hint:"), "{}", stderr(&o));
+}
+
+#[test]
 fn binary_has_no_python_dependency() {
     let dir = tempfile::tempdir().unwrap();
     // Run with a minimal PATH that contains no python binary at all.

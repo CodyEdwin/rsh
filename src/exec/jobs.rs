@@ -350,7 +350,23 @@ pub fn status_from_wait(status: &WaitStatus) -> Option<i32> {
 /// Returns the exit status of `last_pid` when the job exits, or a stop
 /// outcome carrying the pids that are still alive.
 pub fn wait_foreground(pgid: i32, pids: &[i32], last_pid: i32, job_control: bool) -> WaitOutcome {
-    let mut remaining: Vec<i32> = pids.to_vec();
+    wait_foreground_detailed(pgid, pids, last_pid, job_control).0
+}
+
+/// Like `wait_foreground`, but also returns each stage's exit status in the
+/// order of `pids` (for `set -o pipefail`).
+pub fn wait_foreground_detailed(
+    pgid: i32,
+    pids: &[i32],
+    last_pid: i32,
+    job_control: bool,
+) -> (WaitOutcome, Vec<i32>) {
+    let mut statuses: Vec<i32> = vec![0; pids.len()];
+    let record = |statuses: &mut Vec<i32>, pid: i32, status: i32| {
+        if let Some(idx) = pids.iter().position(|p| *p == pid) {
+            statuses[idx] = status;
+        }
+    };
     let mut last_status = 0i32;
     if !job_control {
         // No process groups of our own: wait for each child by pid.
@@ -358,8 +374,10 @@ pub fn wait_foreground(pgid: i32, pids: &[i32], last_pid: i32, job_control: bool
             loop {
                 match waitpid(Pid::from_raw(pid), None) {
                     Ok(status) => {
+                        let st = status_from_wait(&status).unwrap_or(1);
+                        record(&mut statuses, pid, st);
                         if pid == last_pid {
-                            last_status = status_from_wait(&status).unwrap_or(1);
+                            last_status = st;
                         }
                         break;
                     }
@@ -374,27 +392,34 @@ pub fn wait_foreground(pgid: i32, pids: &[i32], last_pid: i32, job_control: bool
                 }
             }
         }
-        return WaitOutcome::Exited(last_status);
+        return (WaitOutcome::Exited(last_status), statuses);
     }
 
+    let mut remaining: Vec<i32> = pids.to_vec();
     while !remaining.is_empty() {
         match waitpid(Pid::from_raw(-pgid), Some(WaitPidFlag::WUNTRACED)) {
             Ok(WaitStatus::Stopped(_pid, sig)) => {
-                return WaitOutcome::Stopped {
-                    signal: sig as i32,
-                    remaining,
-                };
+                return (
+                    WaitOutcome::Stopped {
+                        signal: sig as i32,
+                        remaining,
+                    },
+                    statuses,
+                );
             }
             Ok(WaitStatus::Exited(pid, code)) => {
                 remaining.retain(|p| *p != pid.as_raw());
+                record(&mut statuses, pid.as_raw(), code);
                 if pid.as_raw() == last_pid {
                     last_status = code;
                 }
             }
             Ok(WaitStatus::Signaled(pid, sig, _)) => {
                 remaining.retain(|p| *p != pid.as_raw());
+                let st = 128 + sig as i32;
+                record(&mut statuses, pid.as_raw(), st);
                 if pid.as_raw() == last_pid {
-                    last_status = 128 + sig as i32;
+                    last_status = st;
                 }
             }
             Ok(WaitStatus::Continued(_)) | Ok(WaitStatus::StillAlive) => {}
@@ -404,7 +429,7 @@ pub fn wait_foreground(pgid: i32, pids: &[i32], last_pid: i32, job_control: bool
             Err(_) => break,
         }
     }
-    WaitOutcome::Exited(last_status)
+    (WaitOutcome::Exited(last_status), statuses)
 }
 
 /// Reap finished/stopped background jobs without blocking. Called before each

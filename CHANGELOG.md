@@ -3,6 +3,46 @@
 All notable user-visible changes are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.3.0 — 2026-12-30
+
+AI-friendly shell compatibility release.
+
+- **Command substitution and arithmetic:** `$(...)` and backticks now run
+  natively (in-process output capture via a memory fd; external commands and
+  builtins both captured, subshell-like isolation for `exit`/status); unquoted
+  substitutions word-split while quoted ones stay one argument. `$((...))`
+  evaluates integer arithmetic (variables, parentheses, C-like operators).
+  Malformed forms are hard errors instead of being passed through as literal
+  text.
+- **Redirections:** descriptor duplication `2>&1`, `1>&2`, `>&2`, `N>&M`,
+  combined `&>` / `&>>`, here-strings `<<< word` and heredocs `<<EOF`,
+  `<<'EOF'`, `<<-EOF` (bodies delivered through an in-memory stdin fd, with
+  variable/command expansion for unquoted delimiters). Redirections are applied
+  left-to-right with correct pipe/file ordering.
+- **Bash-style assignments and expansion:** `NAME=value cmd` prefix
+  assignments for external commands and builtins (no shell leakage);
+  `NAME=value` without spaces uses shell word expansion; `${NAME:-default}`,
+  `${NAME:=default}`, `${NAME:+alt}`, `${NAME:?msg}`, `${#NAME}` and ANSI-C
+  `$'...'` quoting. Unsupported parameter expansions fail with a hint.
+- **POSIX builtins and options:** `set -e` / `-u` / `-o pipefail` (and `+`
+  variants), `command -v/-V`, `type`, `eval`, `.` as `source`, `read`
+  (`-r`, multiple variables, heredoc/pipe input), `trap` (accepted no-op), and
+  `test` / `[` / `[[` with file, string, integer predicates, `!`/`&&`/`||`,
+  parentheses and `[[ ]]` glob pattern matching. Non-interactive `errexit`
+  and `nounset` abort with the right status; `pipefail` reports the last
+  failing stage of external and value pipelines.
+- **Bash compound syntax parsed into native AST:** `if ...; then ...; elif ...
+  else ...; fi`, `for x in words; do ...; done`, `while ...; do ...; done`,
+  `until ...; do ...; done`, including nesting, multiline headers/keywords and
+  heredocs in conditions. Statement splitting understands bash blocks,
+  heredocs and line continuations.
+- **Literal `{}` and teaching errors:** bare `{}` is a normal argument, so
+  `xargs -I{}` and `find -exec ... {} \;` work. `case`/`select`/`function`
+  and common bash-only builtins report a hint to use the rsh equivalent or
+  `bash -c '...'`.
+- Tests: unit tests for `arith`, `test`, `posix` heredoc splitting, expansion
+  capture; CLI integration tests covering every area above (23 tests total).
+
 ## 1.2.0 — 2026-12-26
 
 - **Completion after command wrappers:** typing a command after `sudo` now

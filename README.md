@@ -18,6 +18,13 @@ rsh                 # interactive reichsh
 - **Structured language** — values (numbers, strings, lists, maps, closures),
   `let`, `fn`, `if`/`for`/`while`, closures, string interpolation, and pipelines
   over values as well as processes.
+- **Bash/POSIX compatibility** — AI agents and shell scripts can use everyday
+  bash idioms natively: `$(...)`, backticks, `$((...))`, `${NAME:-default}`,
+  `2>&1` / `&>` / heredocs / here-strings, `VAR=val cmd`, `if ...; then ...
+  fi`, `for ...; do ... done`, `while`/`until`, `[[ ... ]]`, `set -e`/
+  `-u`/`-o pipefail`, `command -v`, `type`, `eval`, `.`/`source` and `read`.
+  Unsupported bash syntax fails with an actionable hint instead of silently
+  misbehaving.
 - **Native execution** — external commands are resolved against `PATH` and
   spawned directly (`fork`/`exec`). Pure external pipelines are real OS
   pipelines with `O_CLOEXEC` pipes and process-group job control. Bash is not
@@ -192,17 +199,40 @@ Iterables are lists, strings (characters), maps (keys) and `nil` (nothing).
 
 A statement that is not a keyword, assignment or expression is a command line:
 
-- words, `'single'` and `"double"` quotes, backslash escapes, `$NAME`,
-  `${NAME}`, `$?` (last exit status), `$$` (pid), `{expr}` inside double quotes
+- words, `'single'` and `"double"` quotes, ANSI-C `$'...'` quoting, backslash
+  escapes, `$NAME`, `${NAME}`, `${NAME:-default}`, `${NAME:=default}`,
+  `${NAME:+alt}`, `${NAME:?message}`, `${#NAME}`, `$?` (last exit status),
+  `$$` (pid), `{expr}` inside double quotes
+- command substitution with `$(...)` and backticks (quoted stays one argument,
+  unquoted splits on whitespace) and integer arithmetic `$((...))`
 - tilde expansion (`~`, `~/dir`), globbing of unquoted `*`, `?`, `[...]`
   (dotfiles require an explicit leading dot; no match keeps the pattern)
 - variables are **not** word-split; each shell word stays one argument
-- redirections: `>` `>>` `<` `2>` `2>>` (attached or spaced); fd duplication
-  such as `2>&1`, command substitution and subshells are not supported in v1
+- redirections: `>` `>>` `<` `2>` `2>>`, descriptor duplication `2>&1`,
+  `>&2`, `1>&2`, `N>&M`, combined `&>` / `&>>`, here-strings `<<< word` and
+  heredocs `<<EOF`, `<<'EOF'`, `<<-EOF` (heredoc bodies are delivered via an
+  in-memory fd; no temporary files)
+- prefix environment assignments `NAME=value cmd` (also visible to builtins,
+  never leaking into the shell)
+- bash compound commands `if ...; then ...; elif ...; else ...; fi`,
+  `for x in ...; do ...; done`, `while ...; do ...; done`, `until ...; do
+  ...; done`, including nesting and multiline layouts (each is parsed into
+  native rsh AST nodes, not run through bash)
+- `[ ... ]`, `[[ ... ]]` and `test` expressions with file predicates,
+  string/integer comparisons, `!`, `&&`, `||` and parentheses (`[[ ]]` adds
+  glob pattern matching for `==`/`!=`)
 - `|` pipelines, `&&` / `||` chains, `;` and newline separators, trailing `&`
   for background jobs (`cmd1 & cmd2` works; each `&` backgrounds its pipeline)
 - `^cmd` forces the external binary even when a builtin has the same name
   (e.g. `^sort -r`)
+
+Subshell syntax `( ... )`, process substitution `<(...)`, `case`/`esac`,
+arrays and `case`-style advanced parameter expansion are not implemented;
+unsupported forms report an error or a hint suggesting `bash -c '...'`
+instead of being passed through literally. `read` consumes one line in
+pipelines/heredocs, but a `while read ...; do ...; done < file` loop is not
+streaming yet: the redirected file is re-read for each iteration, so use
+`cat file | each { |line| ... }` or `bash -c` for that pattern.
 
 Pipelines are either **pure external** (real OS pipes, direct terminal I/O,
 job control) or **value pipelines** when any stage is a builtin or rsh
@@ -225,10 +255,28 @@ external utility.
 
 ### Builtins
 
-Command builtins: `alias`, `bg`, `cd`, `disown`, `each`, `echo`, `env`, `exit`,
-`export`, `fg`, `first`, `help`, `jobs`, `json`, `last`, `len`, `map`, `open`,
-`print`, `prompt`, `pwd`, `quit`, `save`, `skip`, `sort`, `source`, `take`,
+Command builtins: `.`, `[`, `[[`, `alias`, `bg`, `cd`, `command`, `disown`,
+`each`, `echo`, `env`, `eval`, `exit`, `export`, `fg`, `first`, `help`, `jobs`,
+`json`, `last`, `len`, `map`, `open`, `print`, `prompt`, `pwd`, `quit`, `read`,
+`save`, `set`, `skip`, `sort`, `source`, `take`, `test`, `trap`, `type`,
 `unalias`, `unset`, `wait`, `where`.
+
+POSIX-style builtins and options:
+
+- `set -e` / `set +e` (errexit, non-interactive), `set -u` / `set +u`
+  (nounset, fatal unset expansion), `set -o pipefail` / `set +o pipefail`
+  (last non-zero pipeline status); `set -- a b` sets positional parameters
+- `command -v NAME` / `command -V NAME` and `type NAME` report aliases,
+  builtins, functions and external paths; `command NAME args...` runs bypassing
+  functions
+- `eval CODE`, `. FILE` / `source FILE`, `read [-r] VAR...`, and `trap`
+  (accepted; traps are not dispatched yet)
+- `test`, `[` and `[[` for file, string and integer expressions
+
+Bash-style `NAME=value` assignments (no spaces around `=`) use shell word
+expansion (e.g. `ID=arch`, `GREETING="hello $USER"`); `NAME = expr` with
+spaces remains an rsh language assignment. Bare `{}` is passed through as a
+literal word so `xargs -I{}` and `find -exec ... {} \;` work.
 
 Expression builtins: `print`, `len`, `str`, `int`, `float`, `range`, `ls`,
 `cat`, `exists`, `env`, `read`, `join`, `split`, `trim`, `upper`, `lower`,
@@ -433,13 +481,17 @@ src/
 │  ├─ ast.rs          AST for expressions, statements and command lines
 │  ├─ lexer.rs        expression lexer with byte spans
 │  ├─ parser.rs       statement/expression parser, splitting, completeness
+│  ├─ posix.rs        heredocs and bash compound-command parsing
+│  ├─ arith.rs        integer arithmetic for $((...))
+│  ├─ test.rs         test / [ / [[ expression evaluator
 │  ├─ cmdline.rs      shell-word/redirection/pipeline/&&/||/& parser
 │  ├─ value.rs        values, functions, lexical environments
 │  ├─ eval.rs         evaluator (control flow, closures, operators)
 │  └─ builtins.rs     native expression functions + command builtins
 ├─ exec/
 │  ├─ mod.rs          expansion, planning, native exec, pipelines, redirs
-│  ├─ expand.rs       quotes, variables, tilde, {expr}, globs, blocks
+│  ├─ expand.rs       quotes, variables, substitutions, tilde, globs, blocks
+│  ├─ capture.rs      fd-level stdout capture for $(...)
 │  └─ jobs.rs         job table, waits, tcsetpgrp/termios, jobs/fg/bg/wait
 ├─ prompt/
 │  ├─ config.rs       PromptConfig + `prompt` settings language
@@ -499,9 +551,11 @@ Intentional changes in 1.0:
   switch. Bash aliases/functions are not imported; add those to `~/.rshrc`.
   Bash scripts run with `bash` explicitly, and `ssh host 'complex bash code'`
   is interpreted by rsh (use `bash -c '…'` for bash-only syntax).
-- No command substitution `$(...)`, subshells `( ... )`, process substitution
-  or fd duplication `2>&1` syntax in v1; use pipes, `save`/`open` and
-  `sh -c '…'` where needed.
+- Command substitution `$(...)`/backticks, `$((...))`, heredocs, here-strings,
+  fd duplication `2>&1`, `VAR=val cmd`, and common bash compound commands and
+  builtins are supported natively (see Commands and pipelines). Subshells
+  `( ... )`, process substitution, `case`/`esac`, arrays and bash-only builtins
+  (`local`, `declare`, ...) remain unsupported; run them via `bash -c '…'`.
 - `Ctrl-Z` is fully supported for direct external pipelines and jobs, but not
   for a captured external command inside a mixed pipeline (an external command
   feeding a builtin filter such as `cat | where { ... }`); use `Ctrl-C` there.

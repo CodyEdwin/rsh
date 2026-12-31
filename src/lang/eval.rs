@@ -48,6 +48,15 @@ impl Shell {
             if self.exit_requested.is_some() {
                 break;
             }
+            if self.errexit
+                && !self.interactive
+                && self.last_status != 0
+                && !self.last_errexit_exempt
+                && self.exit_requested.is_none()
+            {
+                self.exit_requested = Some(self.last_status);
+                break;
+            }
         }
         Ok(Flow::Normal(result))
     }
@@ -62,6 +71,11 @@ impl Shell {
             Stmt::Assign { name, expr, .. } => {
                 let value = self.eval_expr(expr, env)?;
                 env.borrow_mut().assign(name, value);
+                Ok(Flow::Normal(Value::Nil))
+            }
+            Stmt::ShellAssign { name, word, .. } => {
+                let value = crate::exec::expand::expand_target(self, env, &word.raw, word.span)?;
+                env.borrow_mut().assign(name, Value::Str(value));
                 Ok(Flow::Normal(Value::Nil))
             }
             Stmt::Fn {
@@ -140,6 +154,113 @@ impl Shell {
                         break;
                     }
                 }
+                Ok(Flow::Normal(result))
+            }
+            Stmt::PosixIf {
+                branches,
+                else_body,
+                ..
+            } => {
+                let saved_errexit = self.errexit;
+                self.errexit = false;
+                let mut chosen: Option<&Program> = None;
+                for (cond, body) in branches {
+                    let flow = self.exec_program(cond, env);
+                    match flow {
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.errexit = saved_errexit;
+                            return Err(e);
+                        }
+                    }
+                    if self.last_status == 0 {
+                        chosen = Some(body);
+                        break;
+                    }
+                    if self.exit_requested.is_some() {
+                        break;
+                    }
+                }
+                self.errexit = saved_errexit;
+                if let Some(body) = chosen {
+                    return self.exec_program(body, env);
+                }
+                if let Some(body) = else_body {
+                    return self.exec_program(body, env);
+                }
+                // bash: an `if` with no matching branch succeeds.
+                self.last_status = 0;
+                Ok(Flow::Normal(Value::Nil))
+            }
+            Stmt::PosixFor {
+                var, words, body, ..
+            } => {
+                let mut items: Vec<Value> = Vec::new();
+                for word in words {
+                    let expanded =
+                        crate::exec::expand::expand_word_to_args(self, env, &word.raw, word.span)?;
+                    items.extend(expanded.into_iter().map(Value::Str));
+                }
+                let mut result = Value::Nil;
+                let mut body_status = 0i32;
+                for item in items {
+                    let child = Env::child(env);
+                    child.borrow_mut().define(var.clone(), item);
+                    match self.exec_program(body, &child)? {
+                        Flow::Normal(v) => result = v,
+                        Flow::Continue => {
+                            body_status = self.last_status;
+                            continue;
+                        }
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                    }
+                    body_status = self.last_status;
+                    if self.exit_requested.is_some() {
+                        break;
+                    }
+                }
+                self.last_status = body_status;
+                Ok(Flow::Normal(result))
+            }
+            Stmt::PosixWhile {
+                cond, body, until, ..
+            } => {
+                let mut result = Value::Nil;
+                let mut iterations = 0u64;
+                let mut body_status = 0i32;
+                let saved_errexit = self.errexit;
+                loop {
+                    self.errexit = false;
+                    let flow = self.exec_program(cond, env);
+                    self.errexit = saved_errexit;
+                    flow?;
+                    let ok = self.last_status == 0;
+                    if ok == *until {
+                        break;
+                    }
+                    if self.exit_requested.is_some() {
+                        break;
+                    }
+                    iterations += 1;
+                    if iterations > 1_000_000 {
+                        return Err(RshError::new("while loop exceeded 1,000,000 iterations"));
+                    }
+                    match self.exec_program(body, env)? {
+                        Flow::Normal(v) => result = v,
+                        Flow::Continue => {
+                            body_status = self.last_status;
+                            continue;
+                        }
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                    }
+                    body_status = self.last_status;
+                    if self.exit_requested.is_some() {
+                        break;
+                    }
+                }
+                self.last_status = body_status;
                 Ok(Flow::Normal(result))
             }
             Stmt::Return(expr) => {
@@ -385,33 +506,30 @@ impl Shell {
                     i += 2;
                     continue;
                 }
-                let (name, end) = if next == '{' {
-                    let mut j = i + 2;
-                    while j < chars.len() && chars[j] != '}' {
-                        j += 1;
-                    }
-                    if j >= chars.len() {
-                        return Err(RshError::at("unclosed ${...} expansion", span));
-                    }
-                    (chars[i + 2..j].iter().collect::<String>(), j + 1)
+                let (value, end) = if next == '{' {
+                    crate::exec::expand::eval_braced_param(self, env, &chars, i, span)?
                 } else if next.is_ascii_alphabetic() || next == '_' {
                     let mut j = i + 2;
                     while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
                         j += 1;
                     }
-                    (chars[i + 1..j].iter().collect::<String>(), j)
+                    let name: String = chars[i + 1..j].iter().collect();
+                    let value = if let Some(v) = env.borrow().get(&name) {
+                        v.to_text()
+                    } else if let Ok(v) = std::env::var(&name) {
+                        v
+                    } else if strict || self.nounset {
+                        return Err(RshError::at(format!("undefined variable: {name}"), span));
+                    } else {
+                        String::new()
+                    };
+                    (value, j)
                 } else {
                     out.push(ch);
                     i += 1;
                     continue;
                 };
-                if let Some(v) = env.borrow().get(&name) {
-                    out.push_str(&v.to_text());
-                } else if let Ok(v) = std::env::var(&name) {
-                    out.push_str(&v);
-                } else if strict {
-                    return Err(RshError::at(format!("undefined variable: {name}"), span));
-                }
+                out.push_str(&value);
                 i = end;
                 continue;
             }

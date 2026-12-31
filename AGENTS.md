@@ -58,12 +58,17 @@ execution backend for ordinary commands.
 - `src/shell.rs` — `Shell` state: environment, aliases, status, jobs, prompt
   config, output capture.
 - `src/lang/` — `ast`, `lexer`, `parser` (completeness shared with the editor),
-  `cmdline` (shell words, redirections, pipelines, `&&`/`||`/`&`), `value`
-  (values, functions, lexical environments), `eval`, `builtins`.
+  `posix` (heredoc extraction and bash compound-command parsing into native
+  AST nodes, statement splitting), `arith` (`$((...))` integer arithmetic),
+  `test` (`test`/`[`/`[[` evaluator), `cmdline` (shell words, redirections,
+  pipelines, `&&`/`||`/`&`), `value` (values, functions, lexical
+  environments), `eval`, `builtins`.
 - `src/exec/` — `mod` (planning, external spawn, pure external and value
-  pipelines, redirections), `expand` (quotes, variables, tilde, `{expr}`,
-  globs, blocks), `jobs` (job table, waits, `tcsetpgrp`/termios, `jobs`/`fg`/
-  `bg`/`wait`/`disown`).
+  pipelines, redirections, OwnedFd-based fd duplication), `expand` (quotes,
+  variables, `$(...)`/backticks/arithmetic, heredoc bodies, tilde, `{expr}`,
+  globs, blocks, `$'...'`), `capture` (fd-level stdout capture for command
+  substitution), `jobs` (job table, waits, `wait_foreground_detailed` for
+  pipefail, `tcsetpgrp`/termios, `jobs`/`fg`/`bg`/`wait`/`disown`).
 - `src/prompt/` — `config` (`prompt` settings), `info` (git porcelain v2,
   battery), `render` (pure segment/theme rendering, indicators), `worker`
   (async facts, shared snapshot, repaint wakeup).
@@ -86,9 +91,23 @@ execution backend for ordinary commands.
   external binary. Aliases expand only in interactive shells.
 - Blocks (`if`/`for`/`while`/`fn`/closures) parse expressions first and fall
   back to commands; top-level statements parse commands first and only treat
-  unambiguous expression syntax (`name(...)`, literals with operators, `[`,
-  `{`, quotes, `!`, `-`, digits) as expressions. Keep this classification in
-  sync with the highlighter/completer expectations.
+  unambiguous expression syntax (`name(...)`, literals with operators, `[1,
+  2]`, `{`, quotes, `!`, `-`, digits) as expressions. `[ -f x ]` / `[[ ... ]]`
+  are commands, not list literals. Keep this classification in sync with the
+  highlighter/completer expectations.
+- Bash compatibility lives in native code, never a bash backend:
+  `posix::split_statements` groups heredocs and bash keyword blocks (while
+  still honoring rsh line continuations); `posix::parse_compound` produces
+  `Stmt::PosixIf` / `PosixFor` / `PosixWhile`. Bare `NAME=value` without
+  spaces is `Stmt::ShellAssign` (shell word expansion), while `NAME = expr`
+  remains an rsh expression assignment. Conditions of POSIX compounds run with
+  `errexit` temporarily disabled; `last_status` follows bash semantics for
+  loops/branches. Command substitution executes in-process under
+  `exec::capture::capture_stdout` and isolates `exit_requested`.
+- Errors must teach: unsupported bash constructs (`case`, `function`,
+  bash-only builtins, unsupported `${...}` forms) return a message/hint
+  pointing at the rsh equivalent or `bash -c '...'`; never silently pass
+  unexpanded `$(...)`/`${...}` text through to commands.
 
 ## Release
 

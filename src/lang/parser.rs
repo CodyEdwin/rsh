@@ -364,7 +364,13 @@ pub(crate) fn looks_like_expression(s: &str) -> bool {
         return false;
     };
     match first {
-        b'(' | b'[' | b'{' | b'"' | b'\'' | b'!' | b'-' => return true,
+        b'[' => {
+            // `[ -f x ]` / `[[ ... ]]` are commands; `[1, 2]` is a list.
+            return !bytes
+                .get(1)
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'[' || *b == b']');
+        }
+        b'(' | b'{' | b'"' | b'\'' | b'!' | b'-' => return true,
         b'0'..=b'9' => return true,
         _ => {}
     }
@@ -384,6 +390,93 @@ pub(crate) fn looks_like_expression(s: &str) -> bool {
     matches!(bytes.get(i), Some(b'(' | b'[' | b'.'))
 }
 
+/// End of the first shell word starting at the beginning of `s` (respecting
+/// quotes, escapes and `$(...)`), or `None` when it runs to the end without
+/// being followed by whitespace/comment.
+fn first_word_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'\'' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => quote = Some(b),
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                // Skip a command substitution as one unit.
+                let mut j = i + 2;
+                let mut depth = 1i32;
+                let mut inner_quote: Option<u8> = None;
+                while j < bytes.len() && depth > 0 {
+                    let c = bytes[j];
+                    if let Some(q) = inner_quote {
+                        if c == b'\\' && q == b'"' {
+                            j += 2;
+                            continue;
+                        }
+                        if c == q {
+                            inner_quote = None;
+                        }
+                    } else {
+                        match c {
+                            b'\\' => {
+                                j += 2;
+                                continue;
+                            }
+                            b'\'' | b'"' => inner_quote = Some(c),
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// True for `NAME=value command ...`: an assignment prefix followed by a
+/// command, which must be parsed as a command line rather than a variable
+/// assignment.
+fn is_env_prefix_command(s: &str) -> bool {
+    if !looks_like_assignment(s) {
+        return false;
+    }
+    // The first word must bind `=` directly to the name (no `x = 1`).
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'=') {
+        return false;
+    }
+    let end = first_word_end(s);
+    let rest = s[end..].trim_start();
+    !rest.is_empty() && !rest.starts_with('#')
+}
+
 /// How to classify a statement that does not start with a keyword.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -396,6 +489,12 @@ enum Mode {
 
 /// Parse a whole source string into a program.
 pub fn parse_program(src: &str) -> Result<Program, ParseError> {
+    parse_program_mode(src, Mode::CommandFirst)
+}
+
+/// Parse a whole source string into a program, classifying statements in
+/// command-first mode (used for condition/body text of bash compound forms).
+pub(crate) fn parse_program_commands(src: &str) -> Result<Program, ParseError> {
     parse_program_mode(src, Mode::CommandFirst)
 }
 
@@ -415,8 +514,9 @@ fn parse_program_mode(src: &str, mode: Mode) -> Result<Program, ParseError> {
             incomplete: true,
         });
     }
+    let statements: Vec<&str> = crate::lang::posix::split_statements(src)?;
     let mut stmts = Vec::new();
-    for statement in split_statements(src) {
+    for statement in statements {
         if statement.is_empty() {
             continue;
         }
@@ -1068,13 +1168,71 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
         return Ok(Stmt::Expr(Expr::new(ExprKind::Nil, Span::default())));
     }
     let word = first_word(source);
+    if matches!(word, "case" | "select") {
+        return Err(ParseError {
+            message: format!(
+                "'{word}' is not supported by rsh; use if/elif or run it via bash -c '...'"
+            ),
+            span: Span::new(0, source.len()),
+            incomplete: false,
+        });
+    }
+    if word == "function" {
+        return Err(ParseError {
+            message: "bash 'function' syntax is not supported; use `fn name(params) { ... }` or run via bash -c '...'".into(),
+            span: Span::new(0, source.len()),
+            incomplete: false,
+        });
+    }
+    if matches!(
+        word,
+        "then" | "do" | "done" | "fi" | "elif" | "else" | "esac"
+    ) {
+        return Err(ParseError {
+            message: format!(
+                "unexpected '{word}': close bash blocks with `if ...; then ...; fi` / `for ...; do ...; done`, or use rsh blocks `if cond {{ ... }}`"
+            ),
+            span: Span::new(0, source.len()),
+            incomplete: false,
+        });
+    }
+    if crate::lang::posix::is_compound_statement(source) {
+        return crate::lang::posix::parse_compound(source);
+    }
     if STATEMENT_KEYWORDS.contains(&word) && !looks_like_assignment(source) {
         let mut parser = Parser::new(source)?;
         let stmt = parser.parse_statement()?;
         parser.expect_end()?;
         return Ok(stmt);
     }
-    if looks_like_assignment(source) {
+    /// True for `NAME=value` with no whitespace before `=` (bash-style
+    /// assignment). Returns `(name, raw_value)`.
+    fn split_shell_assignment(s: &str) -> Option<(&str, &str)> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+            return None;
+        }
+        let mut i = 1;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'=') {
+            Some((&s[..i], &s[i + 1..]))
+        } else {
+            None
+        }
+    }
+
+    if let Some((name, value)) = split_shell_assignment(source) {
+        if !is_env_prefix_command(source) {
+            return Ok(Stmt::ShellAssign {
+                name: name.to_string(),
+                word: Word::new(value, Span::new(name.len() + 1, source.len())),
+                span: Span::new(0, source.len()),
+            });
+        }
+    }
+    if looks_like_assignment(source) && !is_env_prefix_command(source) {
         let mut parser = Parser::new(source)?;
         let stmt = parser.parse_statement()?;
         parser.expect_end()?;

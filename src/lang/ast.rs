@@ -35,6 +35,13 @@ pub enum Stmt {
         expr: Expr,
         span: Span,
     },
+    /// Bash-style `NAME=value` assignment (no spaces around `=`): the value is
+    /// a shell word expanded like an argument but never word-split.
+    ShellAssign {
+        name: String,
+        word: Word,
+        span: Span,
+    },
     Fn {
         name: String,
         params: Vec<String>,
@@ -55,6 +62,27 @@ pub enum Stmt {
     While {
         cond: Expr,
         body: Program,
+        span: Span,
+    },
+    /// Bash-style `if cond; then body; elif ...; else ...; fi`. Each condition
+    /// is a command program whose exit status decides the branch.
+    PosixIf {
+        branches: Vec<(Program, Program)>,
+        else_body: Option<Program>,
+        span: Span,
+    },
+    /// Bash-style `for name in words; do body; done` ("until" inverts the
+    /// condition for `PosixWhile`).
+    PosixFor {
+        var: String,
+        words: Vec<Word>,
+        body: Program,
+        span: Span,
+    },
+    PosixWhile {
+        cond: Program,
+        body: Program,
+        until: bool,
         span: Span,
     },
     Return(Option<Expr>),
@@ -136,12 +164,31 @@ pub enum RedirKind {
     Append,
     StderrWrite,
     StderrAppend,
+    /// Both stdout and stderr to a file (`&> file`, `&>> file`).
+    WriteBoth,
+    AppendBoth,
+    /// Duplicate a descriptor: payload is the fd being redirected, the target
+    /// word is the source fd (`2>&1` is `FdDup(2)` with target `1`).
+    FdDup(u8),
+    /// Here-document (`<<EOF`), body carried in `Redir::heredoc`.
+    Heredoc,
+    /// Here-string (`<<< word`), target expands to the stdin text.
+    HereString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeredocBody {
+    pub text: String,
+    /// Delimiter was quoted, so the body is literal (no expansion).
+    pub quoted: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Redir {
     pub kind: RedirKind,
     pub target: Word,
+    /// Heredoc body for `RedirKind::Heredoc`.
+    pub heredoc: Option<HeredocBody>,
     pub span: Span,
 }
 
