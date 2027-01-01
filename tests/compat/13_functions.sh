@@ -115,7 +115,7 @@ check fn-exit-in-subshell 'f() { exit 3; echo no; }; (f); echo "rc=$?"' $'rc=3' 
 
 # --- errors / malformed ---
 check_fail local-outside 'local x=1' 'local: can only be used in a function'
-check_fail local-array 'f() { local -a x; }; f' 'unsupported option'
+check local-array 'f() { local -a x=(a b); echo "${x[@]}"; }; f' 'a b' 0
 check_fail fn-missing-semicolon 'f() { echo hi }' "requires ';'"
 check_fail fn-empty-body 'f() { ; }' 'empty body'
 check_fail fn-unclosed 'f() { echo hi;' 'unclosed'

@@ -65,6 +65,97 @@ pub fn rc_files_login() -> Vec<PathBuf> {
     rc_files_in(home_dir().as_deref(), true)
 }
 
+/// Native startup files managed by `rsh --init-config`, with starter
+/// templates. Existing files are left untouched unless `--force` is used.
+const STARTER_FILES: &[(&str, &str)] = &[
+    (
+        ".rshrc",
+        "# ~/.rshrc — interactive rsh startup file\n\
+# Sourced by interactive rsh after .rsh_env, .rsh_aliases and .rsh_functions.\n\
+# Put interactive settings here, for example:\n\
+#   prompt symbol 'λ'\n\
+#   alias ll='ls -la'\n",
+    ),
+    (
+        ".rsh_env",
+        "# ~/.rsh_env — environment for rsh shells\n\
+# Export variables here, for example:\n\
+#   export EDITOR=vim\n\
+#   export PATH=\"$HOME/.local/bin:$PATH\"\n",
+    ),
+    (
+        ".rsh_aliases",
+        "# ~/.rsh_aliases — aliases for interactive rsh\n\
+# Example:\n\
+#   alias ll='ls -la'\n",
+    ),
+    (
+        ".rsh_functions",
+        "# ~/.rsh_functions — shell functions for rsh\n\
+# Example:\n\
+#   greet() { echo \"hello $1\"; }\n",
+    ),
+    (
+        ".rsh_profile",
+        "# ~/.rsh_profile — login-shell profile for rsh\n\
+# Sourced only for login shells (rsh -l / rsh --login / -rsh).\n",
+    ),
+    (
+        ".rsh_logout",
+        "# ~/.rsh_logout — login-shell logout file for rsh\n\
+# Sourced when a login shell exits.\n",
+    ),
+];
+
+/// Paths managed by `rsh --init-config` for a given home directory.
+pub fn init_config_paths(home: &Path) -> Vec<PathBuf> {
+    STARTER_FILES
+        .iter()
+        .map(|(name, _)| home.join(name))
+        .collect()
+}
+
+/// Write a line to stdout, ignoring broken-pipe errors so `rsh --init-config
+/// | head` exits quietly like other shells.
+fn say(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+}
+
+/// Create missing native startup files in `home` (or overwrite them with
+/// `force`). With `print_paths`, only print the managed paths and write
+/// nothing. Returns a process exit status.
+pub fn init_config(home: &Path, force: bool, print_paths: bool) -> i32 {
+    let mut status = 0;
+    for (name, template) in STARTER_FILES {
+        let path = home.join(name);
+        if print_paths {
+            say(&path.display().to_string());
+            continue;
+        }
+        let existed = path.exists();
+        if existed && !force {
+            say(&format!("exists: {}", path.display()));
+            continue;
+        }
+        match std::fs::write(&path, template) {
+            Ok(()) => {
+                if existed {
+                    say(&format!("updated: {}", path.display()));
+                } else {
+                    say(&format!("created: {}", path.display()));
+                }
+            }
+            Err(e) => {
+                eprintln!("rsh: --init-config: {}: {e}", path.display());
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
 /// Source the rc files once for an interactive shell.
 pub fn load_rc(shell: &mut Shell) {
     if shell.rc_loaded {

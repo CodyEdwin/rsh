@@ -1205,6 +1205,12 @@ pub fn is_compound_statement(src: &str) -> bool {
 
 /// Parse a complete bash compound statement into native rsh AST nodes.
 pub fn parse_compound(src: &str) -> Result<Stmt, ParseError> {
+    parse_compound_at(src, 1)
+}
+
+/// Like `parse_compound`, but the first line of `src` is reported as
+/// `base_line` (for `$LINENO` inside the compound's bodies).
+pub fn parse_compound_at(src: &str, base_line: usize) -> Result<Stmt, ParseError> {
     let src = src.trim();
     let span = Span::new(0, src.len());
     // Separate any trailing redirections (`done > out`) from the compound.
@@ -1213,11 +1219,11 @@ pub fn parse_compound(src: &str) -> Result<Stmt, ParseError> {
     let tail = src[core_end..].trim();
     let (word, after) = word_at(core, 0);
     let inner = match word {
-        "if" => parse_if(core, after, span)?,
-        "for" => parse_for(core, after, span)?,
-        "while" => parse_while(core, after, false, span)?,
-        "until" => parse_while(core, after, true, span)?,
-        "case" => parse_case(core, after, span)?,
+        "if" => parse_if(core, after, span, base_line)?,
+        "for" => parse_for(core, after, span, base_line)?,
+        "while" => parse_while(core, after, false, span, base_line)?,
+        "until" => parse_while(core, after, true, span, base_line)?,
+        "case" => parse_case(core, after, span, base_line)?,
         _ => {
             return Err(err(
                 format!("unexpected compound command '{word}'"),
@@ -1238,8 +1244,28 @@ pub fn parse_compound(src: &str) -> Result<Stmt, ParseError> {
     }
 }
 
-fn clause_program(src: &str) -> Result<Program, ParseError> {
-    crate::lang::parser::parse_program_commands(src.trim())
+/// Parse `src[start..end]` as a command program, reporting the first line of
+/// the trimmed source at `base_line + newlines_before(src, first_non_ws)` so
+/// `$LINENO` inside compound bodies matches bash line numbers.
+fn clause_program_at(
+    src: &str,
+    start: usize,
+    end: usize,
+    base_line: usize,
+) -> Result<Program, ParseError> {
+    let raw = &src[start.min(src.len())..end.min(src.len())];
+    let trimmed = raw.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Ok(Program::default());
+    }
+    let lead = raw.len() - raw.trim_start().len();
+    let first = start + lead;
+    let line = base_line
+        + src[..first.min(src.len())]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count();
+    crate::lang::parser::parse_program_commands_at(trimmed, line)
 }
 
 /// Find the end of a case arm body: either a top-level `;;` or the closing
@@ -1434,7 +1460,7 @@ fn find_case_boundary(src: &str, from: usize) -> Result<(usize, usize, bool), Pa
     ))
 }
 
-fn parse_case(src: &str, after: usize, span: Span) -> Result<Stmt, ParseError> {
+fn parse_case(src: &str, after: usize, span: Span, base_line: usize) -> Result<Stmt, ParseError> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = after;
@@ -1611,7 +1637,7 @@ fn parse_case(src: &str, after: usize, span: Span) -> Result<Stmt, ParseError> {
             return Err(err("case pattern needs ')'", Span::new(cursor, len), true));
         }
         let (body_end, next, is_esac) = find_case_boundary(src, k)?;
-        let body = clause_program(&src[k..body_end])?;
+        let body = clause_program_at(src, k, body_end, base_line)?;
         arms.push(CaseArm {
             patterns,
             body,
@@ -1624,7 +1650,7 @@ fn parse_case(src: &str, after: usize, span: Span) -> Result<Stmt, ParseError> {
     }
 }
 
-fn parse_if(src: &str, after_if: usize, span: Span) -> Result<Stmt, ParseError> {
+fn parse_if(src: &str, after_if: usize, span: Span, base_line: usize) -> Result<Stmt, ParseError> {
     let Some(then) = scan_for(src, after_if, &["then"], Vec::new())? else {
         return Err(err(
             "unterminated 'if' (missing 'then')",
@@ -1632,11 +1658,7 @@ fn parse_if(src: &str, after_if: usize, span: Span) -> Result<Stmt, ParseError> 
             true,
         ));
     };
-    let cond_src = src[after_if..then.start]
-        .trim()
-        .trim_end_matches(';')
-        .trim();
-    let cond = clause_program(cond_src)?;
+    let cond = clause_program_at(src, after_if, then.start, base_line)?;
     let mut branches: Vec<(Program, Program)> = vec![(cond, Program::default())];
     let mut cursor = then.end;
     loop {
@@ -1647,7 +1669,7 @@ fn parse_if(src: &str, after_if: usize, span: Span) -> Result<Stmt, ParseError> 
                 true,
             ));
         };
-        let body = clause_program(&src[cursor..found.start])?;
+        let body = clause_program_at(src, cursor, found.start, base_line)?;
         if let Some(last) = branches.last_mut() {
             last.1 = body;
         }
@@ -1660,11 +1682,10 @@ fn parse_if(src: &str, after_if: usize, span: Span) -> Result<Stmt, ParseError> 
                         true,
                     ));
                 };
-                let cond_src = src[found.end..then.start]
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim();
-                branches.push((clause_program(cond_src)?, Program::default()));
+                branches.push((
+                    clause_program_at(src, found.end, then.start, base_line)?,
+                    Program::default(),
+                ));
                 cursor = then.end;
             }
             "else" => {
@@ -1675,7 +1696,7 @@ fn parse_if(src: &str, after_if: usize, span: Span) -> Result<Stmt, ParseError> 
                         true,
                     ));
                 };
-                let else_body = clause_program(&src[found.end..fi.start])?;
+                let else_body = clause_program_at(src, found.end, fi.start, base_line)?;
                 return Ok(Stmt::PosixIf {
                     branches,
                     else_body: Some(else_body),
@@ -1693,7 +1714,12 @@ fn parse_if(src: &str, after_if: usize, span: Span) -> Result<Stmt, ParseError> 
     }
 }
 
-fn parse_for(src: &str, after_for: usize, span: Span) -> Result<Stmt, ParseError> {
+fn parse_for(
+    src: &str,
+    after_for: usize,
+    span: Span,
+    base_line: usize,
+) -> Result<Stmt, ParseError> {
     let bytes = src.as_bytes();
     let mut i = after_for;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -1741,7 +1767,7 @@ fn parse_for(src: &str, after_for: usize, span: Span) -> Result<Stmt, ParseError
             true,
         ));
     };
-    let body = clause_program(&src[do_kw.end..done.start])?;
+    let body = clause_program_at(src, do_kw.end, done.start, base_line)?;
     Ok(Stmt::PosixFor {
         var,
         words,
@@ -1750,7 +1776,13 @@ fn parse_for(src: &str, after_for: usize, span: Span) -> Result<Stmt, ParseError
     })
 }
 
-fn parse_while(src: &str, after: usize, until: bool, span: Span) -> Result<Stmt, ParseError> {
+fn parse_while(
+    src: &str,
+    after: usize,
+    until: bool,
+    span: Span,
+    base_line: usize,
+) -> Result<Stmt, ParseError> {
     let Some(do_kw) = scan_for(src, after, &["do"], Vec::new())? else {
         return Err(err(
             "unterminated loop (missing 'do')",
@@ -1758,8 +1790,7 @@ fn parse_while(src: &str, after: usize, until: bool, span: Span) -> Result<Stmt,
             true,
         ));
     };
-    let cond_src = src[after..do_kw.start].trim().trim_end_matches(';').trim();
-    let cond = clause_program(cond_src)?;
+    let cond = clause_program_at(src, after, do_kw.start, base_line)?;
     let Some(done) = scan_for(src, do_kw.end, &["done"], Vec::new())? else {
         return Err(err(
             "unterminated loop (missing 'done')",
@@ -1767,7 +1798,7 @@ fn parse_while(src: &str, after: usize, until: bool, span: Span) -> Result<Stmt,
             true,
         ));
     };
-    let body = clause_program(&src[do_kw.end..done.start])?;
+    let body = clause_program_at(src, do_kw.end, done.start, base_line)?;
     Ok(Stmt::PosixWhile {
         cond,
         body,

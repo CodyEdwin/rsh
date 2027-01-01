@@ -27,11 +27,16 @@ pub struct ExpandedWord {
     /// An unquoted command substitution appeared, so split marks in `text`
     /// are word separators and an empty result yields no argument.
     pub split: bool,
+    /// A quoted array `"${arr[@]}"` appeared: keep empty elements when splitting.
+    pub preserve_empty: bool,
 }
 
 fn lookup_var(shell: &Shell, env: &EnvRef, name: &str) -> Option<String> {
     if name == "BASHPID" {
         return Some(std::process::id().to_string());
+    }
+    if name == "LINENO" {
+        return Some(shell.current_line.to_string());
     }
     if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
         let idx: usize = name.parse().ok()?;
@@ -173,13 +178,23 @@ fn eval_arith_inner(
     inner: &str,
     span: Span,
 ) -> Result<String, RshError> {
+    let value = eval_arithmetic_text(shell, env, inner, span)?;
+    Ok(value.to_string())
+}
+
+/// Evaluate an arithmetic expression (array subscripts, slice offsets, etc.).
+pub(crate) fn eval_arithmetic_text(
+    shell: &mut Shell,
+    env: &EnvRef,
+    inner: &str,
+    span: Span,
+) -> Result<i64, RshError> {
     // Expand command/arithmetic substitutions and ${...} inside the arithmetic
     // first: `$(( $(echo 2) + 3 ))`, `$((1 + $((2*3))))`, `$(( ${x} + 1 ))`.
     let expanded_inner = expand_arith_substitutions(shell, env, inner, span)?;
     let mut lookup = |name: &str| lookup_var(shell, env, name);
-    let value = arith::eval(&expanded_inner, &mut lookup)
-        .map_err(|e| RshError::at(format!("$((...)): {e}"), span))?;
-    Ok(value.to_string())
+    arith::eval(&expanded_inner, &mut lookup)
+        .map_err(|e| RshError::at(format!("$((...)): {e}"), span))
 }
 
 fn expand_arithmetic(
@@ -248,8 +263,14 @@ fn command_substitute(
     src: &str,
     span: Span,
 ) -> Result<String, RshError> {
-    let program = parse_program(src)
+    // bash reports `$LINENO` inside `$(...)` relative to the line of the
+    // enclosing statement (`current_line`, which for assignments is the end
+    // line), with leading blank lines inside the substitution ignored.
+    let leading_newlines = src.bytes().take_while(|b| *b == b'\n').count();
+    let base_line = shell.current_line.saturating_sub(leading_newlines).max(1);
+    let program = crate::lang::parser::parse_program_at(src, base_line)
         .map_err(|e| RshError::at(format!("command substitution: {}", e.message), span))?;
+    let saved_line = shell.current_line;
     // Substitutions behave like subshells: `exit` and errors inside must not
     // terminate the parent shell. Save the parent's exit request and turn the
     // inner exit code into this command's status.
@@ -257,6 +278,13 @@ fn command_substitute(
     let captured = capture_stdout(shell, |shell| shell.run_program_result(&program, env));
     let inner_exit = shell.exit_requested.take();
     shell.exit_requested = outer_exit;
+    shell.current_line = saved_line;
+    // The substitution ran in-process, so the inner program left its status in
+    // `shell.last_status`; record it before anything else touches it. An
+    // enclosing assignment turns this into `$?` (bash: `X=$(false)` is 1,
+    // while a plain `false; X=1` is 0).
+    let inner_status = inner_exit.unwrap_or(shell.last_status);
+    shell.last_subst_status = Some(inner_status);
     let (_value, text) = match captured {
         Ok(pair) => pair,
         Err(e) => {
@@ -477,7 +505,166 @@ fn replace_expansion(
     out
 }
 
+/// Split a leading `[subscript]` from the rest of a `${...}` body, honoring
+/// quotes and nested brackets inside the subscript. Returns `(subscript, rest)`.
+fn split_subscript_rest(s: &str) -> Option<(&str, &str)> {
+    if !s.starts_with('[') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut j = 1usize;
+    let mut depth = 1i32;
+    let mut quote: Option<u8> = None;
+    while j < bytes.len() && depth > 0 {
+        let b = bytes[j];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'\'' {
+                j += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    Some((&s[1..j - 1], &s[j..]))
+}
+
+/// Join array elements for `${arr[@]}` (marker-separated for word splitting)
+/// or `${arr[*]}` (joined with the first IFS character, default space).
+fn array_join(shell: &mut Shell, env: &EnvRef, items: &[String], at: bool) -> String {
+    if at {
+        if items.is_empty() {
+            return String::new();
+        }
+        return items.join(&SPLIT_MARK.to_string());
+    }
+    let sep = env
+        .borrow()
+        .get("IFS")
+        .map(|v| v.to_text().chars().next().unwrap_or(' '))
+        .unwrap_or(' ');
+    let _ = shell;
+    if items.is_empty() {
+        String::new()
+    } else {
+        items.join(&sep.to_string())
+    }
+}
+
+/// True when `text` is exactly an empty `${arr[@]}` / `${arr[*]}` (or
+/// `${!arr[@]}` keys) expansion. Used to make an empty quoted array expand to
+/// zero arguments while `"[${arr[@]}]"` still yields one literal argument.
+fn whole_array_at_is_empty(shell: &mut Shell, env: &EnvRef, text: &str) -> bool {
+    let t = text.trim();
+    if !t.starts_with("${") || !t.ends_with('}') {
+        return false;
+    }
+    let inner = &t[2..t.len() - 1];
+    if inner.starts_with('#') {
+        return false;
+    }
+    let inner = inner.strip_prefix('!').unwrap_or(inner);
+    let Some(open) = inner.find('[') else {
+        return false;
+    };
+    let base = &inner[..open];
+    let Some((sub, after)) = split_subscript_rest(&inner[open..]) else {
+        return false;
+    };
+    if !after.is_empty() || (sub != "@" && sub != "*") {
+        return false;
+    }
+    let _ = shell;
+    match env.borrow().get(base) {
+        Some(v) => crate::lang::arrays::len(&v) == 0,
+        None => true,
+    }
+}
+
+/// Slice array elements for `${arr[@]:offset[:length]}`.
+///
+/// Indexed arrays slice by **index** (bash: `${a[*]:2}` keeps elements whose
+/// index is at least 2, so sparse arrays are not compacted first), while other
+/// values slice positionally over their element list.
+fn slice_array_items(
+    shell: &mut Shell,
+    env: &EnvRef,
+    value: Option<&Value>,
+    items: &[String],
+    spec: &str,
+    span: Span,
+) -> Result<Vec<String>, RshError> {
+    let (off_raw, len_raw) = match spec.split_once(':') {
+        Some((a, b)) => (a, Some(b)),
+        None => (spec, None),
+    };
+    let offset = if off_raw.trim().is_empty() {
+        0
+    } else {
+        eval_arithmetic_text(shell, env, off_raw.trim(), span)?
+    };
+    let count = match len_raw {
+        Some(raw) if !raw.trim().is_empty() => {
+            let n = eval_arithmetic_text(shell, env, raw.trim(), span)?;
+            if n < 0 {
+                return Err(RshError::at(format!("{n}: substring expression < 0"), span));
+            }
+            Some(n as usize)
+        }
+        _ => None,
+    };
+    if let Some(Value::Array(slots)) = value {
+        let slots = slots.borrow();
+        let max = slots
+            .iter()
+            .rposition(|slot| slot.is_some())
+            .map(|i| i as i64)
+            .unwrap_or(-1);
+        let start = if offset < 0 {
+            (max + 1 + offset).max(0)
+        } else {
+            offset
+        };
+        let mut out: Vec<String> = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            if (idx as i64) < start {
+                continue;
+            }
+            let Some(text) = slot else { continue };
+            if count.is_some_and(|n| out.len() >= n) {
+                break;
+            }
+            out.push(text.clone());
+        }
+        return Ok(out);
+    }
+    let len = items.len() as i64;
+    let start = if offset < 0 {
+        (len + offset).max(0)
+    } else {
+        offset.min(len)
+    } as usize;
+    let end = match count {
+        Some(n) => start.saturating_add(n).min(items.len()),
+        None => items.len(),
+    };
+    Ok(items[start..end.max(start)].to_vec())
+}
+
 /// Split `NAME[index]` into `(NAME, index)` when the name is an identifier.
+#[allow(dead_code)]
 fn split_subscript(s: &str) -> Option<(&str, &str)> {
     let open = s.find('[')?;
     if !s.ends_with(']') {
@@ -488,16 +675,6 @@ fn split_subscript(s: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((name, &s[open + 1..s.len() - 1]))
-}
-
-/// Visible list items for a variable (BASH_REMATCH and other list values).
-fn list_items(env: &EnvRef, name: &str) -> Vec<String> {
-    match env.borrow().get(name) {
-        Some(Value::List(items)) => items.iter().map(|v| v.to_text()).collect(),
-        Some(Value::Str(s)) => vec![s],
-        Some(Value::Nil) | None => Vec::new(),
-        Some(other) => vec![other.to_text()],
-    }
 }
 
 /// Evaluate `${...}` with source at `chars[start] == '$'` and
@@ -525,20 +702,27 @@ pub(crate) fn eval_braced_param(
     if inner == "@" || inner == "*" {
         return Ok((positional_joined(shell), end));
     }
+    if inner == "-" {
+        return Ok((shell.option_flags(), end));
+    }
     // `${#NAME}` / `${#1}` / `${#NAME[@]}` / `${#NAME[0]}`.
     if let Some(rest) = inner.strip_prefix('#') {
-        if let Some((base, subscript)) = split_subscript(rest) {
-            let items = list_items(env, base);
-            if subscript == "@" || subscript == "*" {
-                return Ok((items.len().to_string(), end));
-            } else if let Ok(idx) = subscript.parse::<usize>() {
-                let len = items.get(idx).map(|s| s.chars().count()).unwrap_or(0);
-                return Ok((len.to_string(), end));
+        if let Some(open) = rest.find('[') {
+            let base = &rest[..open];
+            if let Some((subscript, after)) = split_subscript_rest(&rest[open..]) {
+                if after.is_empty() {
+                    if subscript == "@" || subscript == "*" {
+                        let count = env
+                            .borrow()
+                            .get(base)
+                            .map(|v| crate::lang::arrays::len(&v))
+                            .unwrap_or(0);
+                        return Ok((count.to_string(), end));
+                    }
+                    let elem = crate::lang::arrays::get_element(shell, env, base, subscript, span)?;
+                    return Ok((elem.unwrap_or_default().chars().count().to_string(), end));
+                }
             }
-            return Err(RshError::at(
-                format!("unsupported array subscript '${{{inner}}}'"),
-                span,
-            ));
         }
         let value = if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
             let index: usize = rest.parse().unwrap_or(0);
@@ -554,6 +738,22 @@ pub(crate) fn eval_braced_param(
             ));
         };
         return Ok((value.chars().count().to_string(), end));
+    }
+    // `${!NAME[@]}` / `${!NAME[*]}`: array indices or associative keys.
+    if let Some(rest) = inner.strip_prefix('!') {
+        if let Some(open) = rest.find('[') {
+            let base = &rest[..open];
+            if let Some((subscript, after)) = split_subscript_rest(&rest[open..]) {
+                if after.is_empty() && (subscript == "@" || subscript == "*") {
+                    let keys = env
+                        .borrow()
+                        .get(base)
+                        .map(|v| crate::lang::arrays::keys(&v))
+                        .unwrap_or_default();
+                    return Ok((array_join(shell, env, &keys, subscript == "@"), end));
+                }
+            }
+        }
     }
     // Read the parameter name: either NAME or a positional index (`$1`,
     // `${10}`, `${1:-default}` ...).
@@ -588,21 +788,83 @@ pub(crate) fn eval_braced_param(
         ));
     }
     let name = &inner[..n];
-    let rest = &inner[n..];
-    // Array-style subscript: `${NAME[0]}`, `${NAME[@]}` (used by BASH_REMATCH).
-    if let Some(subscript) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        let items = list_items(env, name);
-        let value = if subscript == "@" || subscript == "*" {
-            items.join(" ")
-        } else if let Ok(idx) = subscript.parse::<usize>() {
-            items.get(idx).cloned().unwrap_or_default()
-        } else {
-            return Err(RshError::at(
-                format!("unsupported array subscript '${{{inner}}}'"),
-                span,
-            ));
-        };
-        return Ok((value, end));
+    let mut name_value = name_value;
+    let mut rest = &inner[n..];
+    if let Some((subscript, after)) = split_subscript_rest(rest) {
+        if subscript == "@" || subscript == "*" {
+            let at = subscript == "@";
+            let value = env.borrow().get(name);
+            let items = match &value {
+                Some(v) => crate::lang::arrays::elements(v),
+                None => lookup_var(shell, env, name)
+                    .map(|s| vec![s])
+                    .unwrap_or_default(),
+            };
+            if let Some(spec) = after.strip_prefix(':') {
+                if !spec.starts_with(['-', '=', '+', '?']) {
+                    let sliced = slice_array_items(shell, env, value.as_ref(), &items, spec, span)?;
+                    return Ok((array_join(shell, env, &sliced, at), end));
+                }
+            }
+            if let Some(spec) = after.strip_prefix('/') {
+                let (all, spec) = if let Some(rest) = spec.strip_prefix('/') {
+                    (true, rest)
+                } else {
+                    (false, spec)
+                };
+                let (pat_raw, rep_raw) = split_replacement_spec(spec);
+                let pattern = expand_word_inner(shell, env, pat_raw, span, false)?.text;
+                let replacement = expand_word_inner(shell, env, rep_raw, span, false)?.text;
+                let replaced: Vec<String> = items
+                    .iter()
+                    .map(|item| replace_expansion(item, &pattern, &replacement, all, false, false))
+                    .collect();
+                return Ok((array_join(shell, env, &replaced, at), end));
+            }
+            // Pattern removal per element: ${arr[@]#pat}, ${arr[@]%%pat}.
+            for (prefix, kind) in [("%%", 's'), ("%", 's'), ("##", 'p'), ("#", 'p')] {
+                if let Some(arg) = after.strip_prefix(prefix) {
+                    let pattern = expand_word_inner(shell, env, arg, span, false)?.text;
+                    let longest = prefix.len() == 2;
+                    let out: Vec<String> = items
+                        .iter()
+                        .map(|item| {
+                            if kind == 'p' {
+                                remove_prefix_pattern(item, &pattern, longest)
+                            } else {
+                                remove_suffix_pattern(item, &pattern, longest)
+                            }
+                        })
+                        .collect();
+                    return Ok((array_join(shell, env, &out, at), end));
+                }
+            }
+            // Default/alternate on the whole array: `${arr[@]:-x}` is x only
+            // when there are no elements at all (bash semantics).
+            for (op, colon) in [(":-", true), (":+", true), ("-", false), ("+", false)] {
+                if let Some(arg) = after.strip_prefix(op) {
+                    let empty =
+                        items.is_empty() || (colon && items.len() == 1 && items[0].is_empty());
+                    let use_arg = if op.ends_with('+') { !empty } else { empty };
+                    if !use_arg {
+                        return Ok((array_join(shell, env, &items, at), end));
+                    }
+                    let value = expand_word_inner(shell, env, arg, span, false)?.text;
+                    return Ok((value, end));
+                }
+            }
+            if !after.is_empty() {
+                return Err(RshError::at(
+                    format!(
+                        "unsupported array expansion '${{{inner}}}'; supported: ${{{name}[@]}}, ${{{name}[i]}}, ${{{name}[@]:off[:len]}}, ${{{name}[@]/pat/rep}}, ${{{name}[@]#pat}}, ${{{name}[@]%pat}}"
+                    ),
+                    span,
+                ));
+            }
+            return Ok((array_join(shell, env, &items, at), end));
+        }
+        name_value = crate::lang::arrays::get_element(shell, env, name, subscript, span)?;
+        rest = after;
     }
     if rest.is_empty() {
         return match name_value {
@@ -1018,6 +1280,7 @@ fn expand_word_inner(
     let mut out = String::new();
     let mut glob = false;
     let mut split = false;
+    let mut preserve_empty = false;
     let mut i = 0usize;
 
     // Tilde expansion only applies to an unquoted leading `~` or `~/...`.
@@ -1123,8 +1386,16 @@ fn expand_word_inner(
                     }
                     continue;
                 }
+                if whole_array_at_is_empty(shell, env, &inner) {
+                    split = true;
+                    continue;
+                }
                 let inner = expand_double_inner(shell, env, &inner, span)?;
                 let expanded = shell.interpolate_segment(&inner, env, span, false)?;
+                if expanded.contains(SPLIT_MARK) {
+                    split = true;
+                    preserve_empty = true;
+                }
                 out.push_str(&expanded);
             }
             '$' if chars.get(i + 1) == Some(&'\'') => {
@@ -1175,8 +1446,31 @@ fn expand_word_inner(
                 }
             }
             '$' => {
-                let expanded = expand_dollar(shell, env, &chars, &mut i, span)?;
-                out.push_str(&expanded);
+                let tail_src: String = chars[i..].iter().collect();
+                let whole = tail_src.trim();
+                let mut consumed = false;
+                if whole.starts_with("${") && whole.ends_with('}') {
+                    if let Some(close) = whole.find('}') {
+                        if close + 1 == whole.len()
+                            && whole_array_at_is_empty(shell, env, &whole[..=close])
+                        {
+                            // Advance past the expansion and mark split so an
+                            // empty `${arr[@]}` produces zero arguments.
+                            if let Some(end_idx) = find_matching_brace_char(&chars, i + 1) {
+                                i = end_idx + 1;
+                            }
+                            split = true;
+                            consumed = true;
+                        }
+                    }
+                }
+                if !consumed {
+                    let expanded = expand_dollar(shell, env, &chars, &mut i, span)?;
+                    if expanded.contains(SPLIT_MARK) {
+                        split = true;
+                    }
+                    out.push_str(&expanded);
+                }
             }
             '<' | '>' if chars.get(i + 1) == Some(&'(') => {
                 let path = expand_process_subst(shell, env, &chars, &mut i, span)?;
@@ -1197,6 +1491,7 @@ fn expand_word_inner(
         text: out,
         glob,
         split,
+        preserve_empty,
     })
 }
 
@@ -1279,6 +1574,11 @@ pub fn expand_heredoc(
                     let (value, end) = eval_braced_param(shell, env, &chars, i, span)?;
                     out.push_str(&value);
                     i = end;
+                    continue;
+                }
+                Some('-') => {
+                    out.push_str(&shell.option_flags());
+                    i += 2;
                     continue;
                 }
                 Some(c) if c.is_ascii_alphabetic() || c == '_' => {
@@ -1371,6 +1671,10 @@ fn expand_dollar(
             *i = end;
             Ok(value)
         }
+        Some('-') => {
+            *i = start + 2;
+            Ok(shell.option_flags())
+        }
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {
             let mut j = start + 2;
             while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
@@ -1422,17 +1726,24 @@ pub fn expand_word_to_args(
 ) -> Result<Vec<String>, RshError> {
     let word = expand_word(shell, env, raw, span)?;
     let segments: Vec<String> = if word.split {
-        word.text
-            .split(SPLIT_MARK)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
+        if word.text == SPLIT_MARK.to_string() {
+            Vec::new()
+        } else if word.preserve_empty {
+            word.text.split(SPLIT_MARK).map(str::to_string).collect()
+        } else {
+            word.text
+                .split(SPLIT_MARK)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        }
     } else {
         vec![word.text]
     };
     let mut args = Vec::new();
+    let noglob = shell.noglob;
     for segment in segments {
-        if word.glob && segment.contains(['*', '?', '[']) {
+        if !noglob && word.glob && segment.contains(['*', '?', '[']) {
             if let Some(matches) = glob_expand(&segment) {
                 args.extend(matches);
                 continue;
@@ -1451,7 +1762,12 @@ pub fn expand_target(
     raw: &str,
     span: Span,
 ) -> Result<String, RshError> {
-    Ok(expand_word_inner(shell, env, raw, span, false)?.text)
+    let text = expand_word_inner(shell, env, raw, span, false)?.text;
+    if text.contains(SPLIT_MARK) {
+        Ok(text.replace(SPLIT_MARK, " "))
+    } else {
+        Ok(text)
+    }
 }
 
 /// Split a simple alias value into words for alias expansion. Falls back to

@@ -382,9 +382,10 @@ fn build_editor() -> EditorBundle {
 
 /// Start the interactive shell. `login` selects login-only startup files
 /// (`.rsh_profile`, `.rsh_logout` and their `/etc/rsh` counterparts).
-pub fn run_interactive(login: bool) -> Result<i32, String> {
+pub fn run_interactive(login: bool, xtrace: bool) -> Result<i32, String> {
     let mut shell = Shell::new(true);
     shell.login = login;
+    shell.xtrace = xtrace;
     shell.init_job_control();
     // v0 compatibility aliases would shadow real commands if rls is absent;
     // instead, start with no aliases and let rc files define them.

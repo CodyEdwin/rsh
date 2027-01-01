@@ -18,10 +18,13 @@ tests/compat/run.sh target/release/rsh
 RSH=/usr/local/bin/rsh tests/compat/run.sh
 ```
 
-Each script prints `PASS=N FAIL=N` and exits non-zero on failure. There are 14
-matrices (952 cases in 1.5.0): 01–09 are the cumulative audit corpora; 10–14
+Each script prints `PASS=N FAIL=N` and exits non-zero on failure. There are 17
+matrices (1223 cases in 1.6.0): 01–09 are the cumulative audit corpora; 10–14
 cover subshells, process substitution, brace groups/compound pipelines/chains,
-shell functions (`local`/`return`), and `[[ =~ ]]` regex with `BASH_REMATCH`.
+shell functions (`local`/`return`), and `[[ =~ ]]` regex with `BASH_REMATCH`;
+15–17 cover indexed/associative arrays, `PIPESTATUS` plus bash introspection
+(`LINENO`, `FUNCNAME`, `BASH_SOURCE`, `BASH_LINENO`, `$-`), and shell options
+(`set -x`/PS4, `set -f`, `set -C`/`>|`, `set -o`, `rsh --init-config`).
 
 Additional harnesses in this directory:
 

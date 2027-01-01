@@ -19,10 +19,25 @@ pub enum LoopAction {
     Continue,
 }
 
+/// One entry on the bash introspection call chain (innermost last here;
+/// rendered innermost first by `sync_introspection`). `name` is `None` for
+/// the top-level script frame, `Some("source")` for a sourced file inside a
+/// function, or the function name for a call.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub name: Option<String>,
+    /// Caller line at the point this frame was entered (`0` for `main`).
+    pub line: usize,
+    /// Source file this frame belongs to (`""` for `-c`/stdin at top level).
+    pub source: String,
+}
+
 /// A bash-style shell function defined with `name() { ...; }`.
 #[derive(Clone, Debug)]
 pub struct ShellFunction {
     pub body: Rc<Program>,
+    /// Source file the function was defined in, for `BASH_SOURCE`.
+    pub source: String,
 }
 
 pub struct Shell {
@@ -58,6 +73,11 @@ pub struct Shell {
     pub loop_action: Option<LoopAction>,
     /// PID of the most recent background job, expanded by `$!`.
     pub last_bg_pid: Option<i32>,
+    /// Status of the most recent `$(...)`/backtick substitution in the current
+    /// expansion, so an enclosing assignment can set `$?` from it (bash:
+    /// `X=$(false)` is 1, but `false; X=1` is 0) instead of inheriting whatever
+    /// the in-process substitution run left behind in `last_status`.
+    pub last_subst_status: Option<i32>,
     /// PID of the top-level shell, expanded by `$$` (stays the parent PID in
     /// forked subshells, matching bash).
     pub shell_pid: u32,
@@ -97,6 +117,26 @@ pub struct Shell {
     /// Flow control that escaped a direct compound/brace command-line stage
     /// (e.g. `if ...; then return 3; fi && echo`), consumed by exec_program.
     pub deferred_flow: Option<crate::lang::eval::Flow>,
+    /// Per-stage statuses of the most recently executed pipeline.
+    pub last_pipestatus: Vec<i32>,
+    /// Current source line for `$LINENO`.
+    pub current_line: usize,
+    /// Active introspection frames, outermost first (`main`, functions and
+    /// `source`); `sync_introspection` publishes them as FUNCNAME,
+    /// BASH_LINENO and BASH_SOURCE.
+    pub frames: Vec<Frame>,
+    /// Script mode: `$0` names a script file, so bash keeps a `main` frame in
+    /// FUNCNAME and records the file in BASH_SOURCE.
+    pub script_mode: bool,
+    /// Current source file for `BASH_SOURCE` and function-definition
+    /// tracking (`$0` for scripts, the shell name otherwise).
+    pub source_name: String,
+    /// `set -x` command tracing.
+    pub xtrace: bool,
+    /// `set -f` / `set -o noglob`.
+    pub noglob: bool,
+    /// `set -C` / `set -o noclobber`.
+    pub noclobber: bool,
 }
 
 impl Shell {
@@ -119,6 +159,7 @@ impl Shell {
             exit_requested: None,
             loop_action: None,
             last_bg_pid: None,
+            last_subst_status: None,
             exit_trap: None,
             shell_pid: std::process::id(),
             login: false,
@@ -136,8 +177,25 @@ impl Shell {
             return_requested: None,
             local_env_backups: Vec::new(),
             deferred_flow: None,
+            last_pipestatus: Vec::new(),
+            current_line: 1,
+            frames: Vec::new(),
+            script_mode: false,
+            source_name: "rsh".to_string(),
+            xtrace: false,
+            noglob: false,
+            noclobber: false,
         };
         builtins::install_native_functions(&mut shell);
+        {
+            let mut env = shell.env.borrow_mut();
+            env.define("PIPESTATUS", Value::array(vec!["0".to_string()]));
+            env.define("FUNCNAME", Value::array(Vec::new()));
+            // Empty until a frame exists: bash reports no BASH_LINENO at the top
+            // level of `-c`/stdin, but records `0` for a script's main frame.
+            env.define("BASH_LINENO", Value::array(Vec::new()));
+            env.define("BASH_SOURCE", Value::array(Vec::new()));
+        }
         shell
     }
 
@@ -247,6 +305,134 @@ impl Shell {
                 }
             }
         }
+    }
+
+    /// Rebuild FUNCNAME / BASH_LINENO / BASH_SOURCE from the frame stack,
+    /// innermost first (bash ordering). Frames without a name (the script's
+    /// `main` frame and a top-level `source`) contribute to BASH_LINENO and
+    /// BASH_SOURCE but not FUNCNAME, matching bash.
+    pub fn sync_introspection(&mut self) {
+        // bash publishes FUNCNAME only while a function is executing; inside a
+        // sourced file at top level the arrays still record the source frame.
+        let has_function = self
+            .frames
+            .iter()
+            .any(|f| matches!(&f.name, Some(name) if name != "source"));
+        let mut names: Vec<String> = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
+        let mut sources: Vec<String> = Vec::new();
+        for frame in self.frames.iter().rev() {
+            if has_function {
+                names.push(frame.name.clone().unwrap_or_else(|| "main".to_string()));
+            }
+            lines.push(frame.line.to_string());
+            sources.push(frame.source.clone());
+        }
+        let mut env = self.env.borrow_mut();
+        env.define_global("FUNCNAME", Value::array(names));
+        env.define_global("BASH_LINENO", Value::array(lines));
+        env.define_global("BASH_SOURCE", Value::array(sources));
+    }
+
+    /// Enter a script's top-level `main` frame. Bash only publishes `main` in
+    /// `FUNCNAME` (and a matching `BASH_SOURCE`/`BASH_LINENO` entry) when `$0`
+    /// names a script file, not for `-c`, stdin or the interactive shell.
+    pub fn enter_script_frame(&mut self, path: &str) {
+        self.script_mode = true;
+        self.source_name = path.to_string();
+        self.frames.push(Frame {
+            name: None,
+            line: 0,
+            source: path.to_string(),
+        });
+        self.sync_introspection();
+    }
+
+    pub fn frame_source(&self) -> String {
+        self.frames
+            .last()
+            .map(|frame| frame.source.clone())
+            .unwrap_or_else(|| self.source_name.clone())
+    }
+
+    /// Push the top-level frame for a script file (`main`) or interactive
+    /// shell (`main` with an empty source name), so BASH_SOURCE/FUNCNAME mirror
+    /// bash without special-casing every lookup. `-c` and stdin keep an empty
+    /// stack (bash reports `bash` for BASH_SOURCE inside functions there).
+    pub fn push_main_frame(&mut self, source: Option<&str>) {
+        match source {
+            Some(path) => {
+                self.script_mode = true;
+                self.source_name = path.to_string();
+                self.frames.push(Frame {
+                    name: None,
+                    line: 0,
+                    source: path.to_string(),
+                });
+            }
+            None if self.interactive => {
+                self.frames.push(Frame {
+                    name: None,
+                    line: 0,
+                    source: String::new(),
+                });
+            }
+            None => {}
+        }
+        self.sync_introspection();
+    }
+
+    /// Pop the top-level frame pushed by `push_main_frame`.
+    pub fn pop_main_frame(&mut self) {
+        self.frames.pop();
+        self.script_mode = false;
+        self.sync_introspection();
+    }
+
+    /// Push a `source` frame for a file being sourced and return the previous
+    /// `source_name` to restore afterwards.
+    pub fn push_source_frame(&mut self, path: &str) -> String {
+        let saved = std::mem::replace(&mut self.source_name, path.to_string());
+        self.frames.push(Frame {
+            name: Some("source".to_string()),
+            line: self.current_line,
+            source: path.to_string(),
+        });
+        self.sync_introspection();
+        saved
+    }
+
+    /// Pop a `source` frame and restore the previous source file name.
+    pub fn pop_source_frame(&mut self, saved_source: String) {
+        self.frames.pop();
+        self.source_name = saved_source;
+        self.sync_introspection();
+    }
+
+    /// `$-`: the enabled single-letter options in bash's canonical order
+    /// (`e`, `f`, `i`, `u`, `x`, `C`) so scripts that string-match on `$-`
+    /// behave the same under rsh and bash.
+    pub fn option_flags(&self) -> String {
+        let mut out = String::new();
+        if self.errexit {
+            out.push('e');
+        }
+        if self.noglob {
+            out.push('f');
+        }
+        if self.interactive {
+            out.push('i');
+        }
+        if self.nounset {
+            out.push('u');
+        }
+        if self.xtrace {
+            out.push('x');
+        }
+        if self.noclobber {
+            out.push('C');
+        }
+        out
     }
 
     /// Assign through the lexical chain.

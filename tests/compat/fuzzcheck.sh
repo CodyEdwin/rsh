@@ -31,6 +31,11 @@ body'
     'cat <()' 'cat <(echo hi' 'echo hi > >(cat'
     'if true; then echo hi |' 'for i in 1; do (echo) |'
     'echo "a $(echo "b)"' 'echo $((1/0))'
+    'a=(' 'a=(1 2' 'declare -A m; m[' 'declare -A m; m[k' 'a[1]=' 'a[-]=x'
+    'echo "${a[@]"' 'echo "${!a[@]' 'echo "${a[' 'echo "${a[@]:' 'echo "${a[@]/'
+    'read -a' 'read -a x <<<' 'local -a' 'declare -A' 'unset "a['
+    'set -o' 'set -o bogus' 'set -Z' 'set -x; set -' 'set -fCu'
+    'PS4=' 'PS4="${' '2>| f' 'echo hi >|' 'echo hi 3>|' 'rsh --init-config x'
 )
 fail=0
 runs=0
@@ -63,6 +68,12 @@ fi'
     '[[ abc =~ ^(a)(b) ]] && echo "${BASH_REMATCH[1]}"'
     'echo "$(cat <(echo nested))" | { read l; echo "$l"; }'
     'while read -r l; do echo "L:$l"; done < <(printf "a\nb\n")'
+    'a=(one two three); a+=(four); echo "${#a[@]} ${a[1]} ${a[@]}"'
+    'declare -A m; m["k k"]=v; for k in "${!m[@]}"; do echo "$k=${m[$k]}"; done'
+    'for e in "${a[@]:1:2}"; do echo "${e//x/X}"; done'
+    'printf "p q r\n" | { read -a xs; echo "${#xs[@]}"; }'
+    'false | true | false; echo "${PIPESTATUS[@]} $?"'
+    'set -x; PS4="[\$LINENO] "; set -f; set -C; echo "$-"; set +x'
 )
 for seed in "${seeds[@]}"; do
     # Every proper prefix (the full seed is already covered by diffcheck).

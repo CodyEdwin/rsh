@@ -24,15 +24,24 @@ rsh                 # interactive reichsh
   fi`, `for ...; do ... done`, `while`/`until`, `[[ ... ]]`, `set -e`/
   `-u`/`-o pipefail`, `case ... esac`, `${v#pat}`/`${v%pat}`/`${v:off:len}`/
   `${v//pat/rep}` expansions, `trap ... EXIT`, `command -v`, `type`, `eval`,
-  `.`/`source`, `read` and `while read ... < file`. rsh 1.5 adds
+  `.`/`source`, `read` and `while read ... < file`. rsh 1.5 added
   **fork-isolated subshells `( ... )`**, **brace groups `{ ...; }`**,
   **compound commands in pipelines and `&&`/`||` chains**, **bash-style shell
   functions** (`name() { ...; }`, `function name`, `local`, `return`,
   recursion), **process substitution `<( ... )`/`>( ... )`**, **`[[ str =~ regex ]]`**
-  with `BASH_REMATCH`, and **`rsh -n`** syntax checking. rsh has its own
-  startup files (`~/.rshrc`, `~/.rsh_env`, `~/.rsh_aliases`, `~/.rsh_functions`,
-  `~/.rsh_profile`, `~/.rsh_logout`). Unsupported bash syntax still fails with
-  an actionable hint instead of silently misbehaving.
+  with `BASH_REMATCH`, and **`rsh -n`** syntax checking. rsh 1.6 adds
+  **bash-compatible indexed and associative arrays** (`arr=(...)`, `arr+=(...)`,
+  `arr[i]=value`, `unset 'arr[i]'`, `${arr[@]}`, `${#arr[@]}`, `${!arr[@]}`,
+  `${arr[@]:off:len}`, `${arr[@]/pat/rep}`, `${arr[@]#pat}`, `${arr[@]%pat}`,
+  `read -a`, `declare -a`/`-A`, `local -a`), **`PIPESTATUS`** for every pipeline
+  shape, **introspection variables** (`LINENO` with accurate offsets in compound
+  bodies and nested functions, `FUNCNAME`, `BASH_SOURCE`, `BASH_LINENO`, `$-`),
+  **shell options** (`set -x`/`rsh -x` with `PS4`, `set -f`, `set -C` noclobber
+  with `>|`, `set -o` reporting, combined short flags), and
+  **`rsh --init-config`** (`--force`, `--print-paths`) to scaffold the
+  startup files (`~/.rshrc`, `~/.rsh_env`, `~/.rsh_aliases`,
+  `~/.rsh_functions`, `~/.rsh_profile`, `~/.rsh_logout`). Unsupported bash
+  syntax still fails with an actionable hint instead of silently misbehaving.
 - **Native execution** — external commands are resolved against `PATH` and
   spawned directly (`fork`/`exec`). Pure external pipelines are real OS
   pipelines with `O_CLOEXEC` pipes and process-group job control. Bash is not
@@ -170,13 +179,25 @@ greet rsh
 diff <(printf "a\nb\n") <(printf "a\nc\n") || true
 [[ abc123 =~ ^([a-z]+)([0-9]+)$ ]] && echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
 
+# Bash-style arrays, PIPESTATUS, introspection and options (rsh 1.6)
+arr=(one "two three"); arr+=(four); arr[1]=TWO
+echo "${#arr[@]} ${arr[1]} ${arr[@]} ${!arr[@]}"
+declare -A map; map[k]=v; map["a b"]=w; echo "${map[k]} ${#map[@]}"
+false | true; echo "${PIPESTATUS[@]} $?"
+f() { echo "$LINENO ${FUNCNAME[0]} $BASH_SOURCE"; }; f
+set -x; echo traced; set +x                # xtrace honoring PS4
+set -C; echo hi > file; echo forced >| file # noclobber + override
+rsh --init-config --print-paths            # list managed startup files
+
 # Conditionals, background jobs and exit statuses
 definitely_not_a_command || echo "fallback runs"
 sleep 1 & wait; echo done
 ```
 
 `rsh -n -c 'code'`, `rsh -n script.rsh` and `... | rsh -n` check syntax
-without executing anything (status 2 on syntax errors).
+without executing anything (status 2 on syntax errors). `rsh -x` traces from
+the first statement, and `rsh --init-config` creates the `~/.rsh*` startup
+files (`--force` overwrites, `--print-paths` prints them without writing).
 
 Try `help` inside the shell for a compact reference.
 
@@ -301,14 +322,102 @@ A statement that is not a keyword, assignment or expression is a command line:
 - `^cmd` forces the external binary even when a builtin has the same name
   (e.g. `^sort -r`)
 
-Remaining limitations: bash arrays (`arr=(...)`, `${arr[@]}` assignment),
-`case` fallthrough (`;&`/`;;&`), less common parameter expansions such as
-`${v^^}`/`${v,,}`/`${!var}`/`${var@Q}`, `>|` noclobber redirection, signal-trap
-dispatch (accepted as no-ops), and heredocs attached directly to a compound
-statement. In `[[ $x == $pattern ]]` the right-hand side is always treated as
-a glob pattern (quoting the pattern does not force a literal comparison).
-Unsupported forms report an error or an actionable hint suggesting `bash -c
-'...'` instead of being passed through literally.
+Remaining limitations: `case` fallthrough (`;&`/`;;&`), less common parameter
+expansions such as `${v^^}`/`${v,,}`/`${var@Q}`/`${!var}` (including on array
+elements), signal-trap dispatch (accepted as no-ops), and heredocs attached
+directly to a compound statement. In `[[ $x == $pattern ]]` the right-hand
+side is always treated as a glob pattern (quoting the pattern does not force a
+literal comparison). Unsupported forms report an error or an actionable hint
+suggesting `bash -c '...'` instead of being passed through literally.
+
+### Arrays (indexed and associative)
+
+rsh 1.6 implements bash-style arrays natively:
+
+```rsh
+arr=(one two three)              # indexed array literal
+arr+=("four five")               # append (each word is one element)
+arr[1]=TWO                       # index assignment (negative indices allowed)
+arr[3]+=X                        # append to one element
+declare -A map                   # associative array (declare -a for indexed)
+map[key]=value; map["a b"]=w     # keys may contain spaces and quotes
+local -a list=(a b)              # inside functions
+```
+
+Expansion:
+
+- `${arr[i]}` (integer arithmetic index, negative counts from the end),
+  `${arr[@]}` / `${arr[*]}` for all elements, `${!arr[@]}` / `${!arr[*]}`
+  for indices or associative keys, `${#arr[@]}` for the element count,
+  `${#arr[i]}` for one element's length
+- slicing `${arr[@]:offset[:length]}` (negative offsets/lengths allowed)
+- per-element substitution `${arr[@]/pat/rep}`, `${arr[@]//pat/rep}` and
+  pattern removal `${arr[@]#pat}`, `${arr[@]##pat}`, `${arr[@]%pat}`,
+  `${arr[@]%%pat}`
+- default/alternate forms `${arr[@]:-x}`, `${arr[@]:+x}` treat "unset or zero
+  elements" as the empty case
+- `"${arr[@]}"` expands to one word per element (embedded spaces survive);
+  an empty array expands to zero words; `"${arr[*]}"` joins with the first
+  `IFS` character
+- `for e in "${arr[@]}"` iterates elements, `for k in "${!map[@]}"` iterates
+  associative keys
+
+Array builtins: `read -a NAME` (split the line into an indexed array),
+`unset 'arr[i]'` / `unset 'map[key]'` (clear one element, leaving a hole that
+`${#arr[@]}` excludes), `declare -a`/`declare -A` (with or without
+`NAME=(...)` initializers and `-g`/`-p`), `local -a`/`local -A`, and
+`typeset`. Scalar variables are unchanged: `x=plain` still behaves as a
+scalar, `${x[0]}` reads it, and `x+=(y)` converts it to an indexed array.
+Declaring `-A` before use is preferred: a subscripted assignment on an
+undeclared variable creates an indexed array, so `m[k]=v` sets `m[0]`.
+
+### `PIPESTATUS`, `LINENO` and introspection
+
+- `PIPESTATUS` is an array of the per-stage exit statuses of the most recent
+  pipeline (`false | true` → `1 0`), for pure external, mixed/value, builtin,
+  subshell, brace-group and function pipelines. `$?` still holds the pipeline
+  status, and with `set -o pipefail` the last non-zero stage wins. `! pipeline`
+  inverts `$?` while `PIPESTATUS` keeps the underlying stage statuses. Any
+  subsequent command (including `echo`) resets it, as in bash.
+- `LINENO` is the current source line, accurate at top level, inside
+  `if`/`for`/`while`/`case`/brace/subshell bodies, inside here-doc users,
+  inside functions and for nested function definitions; assignments anchor at
+  the line the statement starts. Command substitution and `eval` inherit the
+  line of the enclosing statement.
+- `FUNCNAME`, `BASH_SOURCE` and `BASH_LINENO` are arrays ordered innermost
+  first, like bash. In script mode (`$0` is a file) the outermost frame is
+  `main`; in `-c`/stdin/interactive there is no `main` frame and the arrays
+  are empty at top level (matching bash). `source` pushes a frame that records
+  the file and caller line.
+- `$-` reports the enabled single-letter options in bash's canonical order:
+  `e`, `f`, `i`, `u`, `x`, `C`.
+
+### Shell options
+
+Run `set -o` to print the current state of `errexit`, `nounset`, `pipefail`,
+`xtrace`, `noglob` and `noclobber` (`on`/`off`). Options can be set either
+way — `set -f`/`set +f` or `set -o noglob`/`set +o noglob`:
+
+- `set -e` / `set +e` — errexit (non-interactive)
+- `set -u` / `set +u` — nounset (fatal unset expansion)
+- `set -o pipefail` / `set +o pipefail` — last non-zero pipeline stage status
+- `set -x` / `set +x` (and `rsh -x` / `rsh -xc CODE`) — xtrace: each command
+  is echoed to stderr prefixed by `PS4` (default `+ `), which is expanded
+  (so `PS4='[$LINENO] '` works); assignments, pipelines and external commands
+  are traced
+- `set -f` / `set +f` (or `-o noglob`) — disable pathname expansion; `*`, `?`
+  and `[` stay literal (`echo *` prints `*`)
+- `set -C` / `set +C` (or `-o noclobber`) — refuse to overwrite an existing
+  regular file with `>` (status 1 and a diagnostic, the file is untouched);
+  `>|` overrides noclobber for one redirection, `>>` is unaffected
+- combined short flags work: `set -fCu`, `set -eu`, `rsh -xc 'code'`
+
+`rsh --init-config` scaffolds the startup files: it creates any missing
+`~/.rshrc`, `~/.rsh_env`, `~/.rsh_aliases`, `~/.rsh_functions`,
+`~/.rsh_profile` and `~/.rsh_logout`, reporting `created:` for new files,
+`exists:` for ones left alone, and `updated:` when `--force` overwrites them.
+`--print-paths` prints the managed paths (one per line) and writes nothing.
+`--init-config` cannot be combined with `-c`, a script argument, stdin or `-n`.
 
 Pipelines are either **pure external** (real OS pipes, direct terminal I/O,
 job control) or **value pipelines** when any stage is a builtin or rsh
@@ -331,22 +440,26 @@ external utility.
 
 ### Builtins
 
-Command builtins: `.`, `[`, `[[`, `alias`, `bg`, `cd`, `command`, `disown`,
-`each`, `echo`, `env`, `eval`, `exit`, `export`, `fg`, `first`, `help`, `jobs`,
-`json`, `last`, `len`, `local`, `map`, `open`, `print`, `prompt`, `pwd`,
-`quit`, `read`, `return`, `save`, `set`, `shift`, `skip`, `sort`, `source`,
-`take`, `test`, `trap`, `type`, `unalias`, `unset`, `wait`, `where`.
+Command builtins: `.`, `[`, `[[`, `alias`, `bg`, `cd`, `command`, `declare`,
+`disown`, `each`, `echo`, `env`, `eval`, `exit`, `export`, `fg`, `first`,
+`help`, `jobs`, `json`, `last`, `len`, `local`, `map`, `open`, `print`,
+`prompt`, `pwd`, `quit`, `read`, `return`, `save`, `set`, `shift`, `skip`,
+`sort`, `source`, `take`, `test`, `trap`, `type`, `typeset`, `unalias`,
+`unset`, `wait`, `where`.
 
 POSIX-style builtins and options:
 
 - `set -e` / `set +e` (errexit, non-interactive), `set -u` / `set +u`
   (nounset, fatal unset expansion), `set -o pipefail` / `set +o pipefail`
-  (last non-zero pipeline status); `set -- a b` sets positional parameters
+  (last non-zero pipeline status), `set -x`/`set -f`/`set -C` and the other
+  1.6 options (see [Shell options](#shell-options)); `set -- a b` sets
+  positional parameters
 - `command -v NAME` / `command -V NAME` and `type [-t|-p] NAME` report
   aliases, keywords, builtins, functions and external paths; `command NAME
   args...` runs bypassing functions and propagates prefix env assignments.
 - `eval CODE`, `. FILE [ARGS...]` / `source FILE [ARGS...]`,
-  `read [-r] VAR...`, `shift [N]`, `test -t FD`, the `:` no-op builtin and
+  `read [-r] [-a ARRAY] VAR...`, `shift [N]`, `test -t FD`, the `:` no-op
+  builtin and
   `trap 'CMD' EXIT` (dispatched at exit of `-c`/scripts/stdin; signal traps
   accepted as no-ops); `break`/`continue` also work as commands
   (`[ cond ] && break`) inside POSIX loops
@@ -440,6 +553,12 @@ and functions are never read — define those in the rsh files.
 
 The old `~/.config/reichsh/config.toml` is no longer read; migrate its
 `[prompt]` settings to `prompt ...` lines in `~/.rshrc`.
+
+Run `rsh --init-config` once after installing to create any missing startup
+file (`~/.rshrc`, `~/.rsh_env`, `~/.rsh_aliases`, `~/.rsh_functions`,
+`~/.rsh_profile`, `~/.rsh_logout`) with a commented starting template; existing
+files are left alone unless `--force` is passed, and `--print-paths` just
+lists the paths rsh manages.
 
 ### Job control and statuses
 
@@ -569,7 +688,7 @@ cargo test                    # unit + CLI integration + PTY integration
 cargo test --release          # release-mode suites
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-tests/compat/run.sh           # 14 bash compatibility matrices (952 cases)
+tests/compat/run.sh           # 17 bash compatibility matrices (1223 cases)
 bash tests/compat/diffcheck.sh  # rsh-vs-bash differential + malformed corpus
 bash tests/compat/fuzzcheck.sh  # prefix-truncation malformed-input fuzz
 ./scripts/bench.sh            # ignored performance suites + slow-git test
@@ -594,20 +713,22 @@ push and pull request, plus an install smoke test (`PREFIX=/usr DESTDIR=...
   isolation/background/Ctrl-C, process substitution, shell functions, and the
   slow-git async prompt/repaint test. The PTY harness answers cursor-position
   queries like a real terminal.
-- `tests/compat/` holds 14 bash-driven compatibility matrices (952 cases total)
+- `tests/compat/` holds 17 bash-driven compatibility matrices (1223 cases total)
   covering the 1.0–1.4 audit corpora plus subshells, process substitution,
-  brace groups/compound pipelines, shell functions and regex. `diffcheck.sh`
-  compares rsh against bash over a curated supported-subset corpus and runs
-  malformed-input checks; `fuzzcheck.sh` runs 500+ malformed/prefix-truncated
-  inputs with a timeout, failing on panics, aborts or hangs.
+  brace groups/compound pipelines, shell functions, regex, arrays,
+  `PIPESTATUS`/introspection and shell options. `diffcheck.sh` compares rsh
+  against bash over a curated supported-subset corpus and runs malformed-input
+  checks; `fuzzcheck.sh` runs 860+ malformed/prefix-truncated inputs with a
+  timeout, failing on panics, aborts or hangs.
 
 ## Architecture
 
 ```
 src/
 ├─ main.rs            thin entry point
-├─ cli.rs             argument parsing, -c/script/stdin/interactive dispatch
-├─ rc.rs              rsh-native startup/logout file loading
+├─ cli.rs             argument parsing, -c/script/stdin/interactive dispatch,
+│                     -n syntax check, -x xtrace, --init-config
+├─ rc.rs              rsh-native startup/logout file loading + --init-config
 ├─ shell.rs           Shell state: env, aliases/functions, locals, jobs, prompt
 ├─ lang/
 │  ├─ ast.rs          AST for expressions, statements and command lines
@@ -619,6 +740,7 @@ src/
 │  ├─ regex.rs        POSIX ERE regcomp/regexec wrapper for [[ =~ ]]
 │  ├─ cmdline.rs      shell-word/redirection/pipeline/&&/||/& parser
 │  ├─ value.rs        values, functions, lexical environments
+│  ├─ arrays.rs       indexed/associative arrays: storage, assign, unset
 │  ├─ eval.rs         evaluator (control flow, closures, operators)
 │  └─ builtins.rs     native expression functions + command builtins
 ├─ exec/
@@ -689,12 +811,15 @@ Intentional changes in 1.0:
   Bash scripts run with `bash` explicitly, and `ssh host 'complex bash code'`
   is interpreted by rsh (use `bash -c '…'` for bash-only syntax).
 - Command substitution `$(...)`/backticks, `$((...))`, heredocs, here-strings,
-  fd duplication `2>&1`, `VAR=val cmd`, common bash compound commands, and
+  fd duplication `2>&1`, `VAR=val cmd`, common bash compound commands,
   (new in 1.5) subshells, brace groups, compound pipelines/chains, process
-  substitution, shell functions with `local`/`return`, and `[[ =~ ]]` regex
-  are supported natively (see Commands and pipelines). Bash arrays and a few
-  rarer constructs (`declare`, `;&`/`;;&`, `${v^^}`) remain unsupported; run
-  them via `bash -c '…'`.
+  substitution, shell functions with `local`/`return`, and `[[ =~ ]]` regex,
+  and (new in 1.6) indexed/associative arrays, `PIPESTATUS`, `LINENO`/
+  `FUNCNAME`/`BASH_SOURCE`/`BASH_LINENO`/`$-`, `set -x`/`-f`/`-C`, `>|` and
+  `rsh --init-config` are supported natively (see Arrays, `PIPESTATUS`,
+  introspection and Shell options). A few rarer constructs (`;&`/`;;&`,
+  `${v^^}`, `${var@Q}`, signal-trap dispatch) remain unsupported; run them via
+  `bash -c '…'`.
 - `Ctrl-Z` is fully supported for direct external pipelines and jobs, but not
   for a captured external command inside a mixed pipeline (an external command
   feeding a builtin filter such as `cat | where { ... }`); use `Ctrl-C` there.
@@ -708,8 +833,9 @@ Bash scripts are not interpreted by rsh; run them with `bash script.sh` or
 
 ## Non-goals for 1.0
 
-Full bash/POSIX syntax compatibility (arrays, bash-only builtins, job-control
-extras, sourcing `.bashrc` directly), Windows-native support, plugin/package
+Full bash/POSIX syntax compatibility (`case` fallthrough, the long tail of
+parameter expansions, bash-only builtins, job-control extras, signal-trap
+dispatch, sourcing `.bashrc` directly), Windows-native support, plugin/package
 management, an in-process bash-completion bridge, and terminal multiplexing. Linux is the target; the POSIX-oriented code may be
 portable to macOS later.
 

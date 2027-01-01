@@ -177,6 +177,15 @@ impl Env {
         false
     }
 
+    /// Define/overwrite a binding at the root of the environment chain.
+    pub fn define_global(&mut self, name: &str, value: Value) {
+        if let Some(p) = &self.parent {
+            p.borrow_mut().define_global(name, value);
+        } else {
+            self.vars.insert(name.to_string(), value);
+        }
+    }
+
     pub fn remove_local(&mut self, name: &str) -> Option<Value> {
         self.vars.remove(name)
     }
@@ -250,6 +259,10 @@ pub enum Value {
     Str(String),
     List(Rc<Vec<Value>>),
     Map(Rc<Vec<(String, Value)>>),
+    /// Bash-style indexed array; `None` slots are unset elements.
+    Array(Rc<RefCell<Vec<Option<String>>>>),
+    /// Bash-style associative array (insertion-ordered key/value pairs).
+    Assoc(Rc<RefCell<Vec<(String, String)>>>),
     Function(Rc<Function>),
 }
 
@@ -260,6 +273,14 @@ impl Value {
 
     pub fn map(pairs: Vec<(String, Value)>) -> Self {
         Value::Map(Rc::new(pairs))
+    }
+
+    pub fn array(items: Vec<String>) -> Self {
+        Value::Array(Rc::new(RefCell::new(items.into_iter().map(Some).collect())))
+    }
+
+    pub fn assoc(pairs: Vec<(String, String)>) -> Self {
+        Value::Assoc(Rc::new(RefCell::new(pairs)))
     }
 
     pub fn string(s: impl Into<String>) -> Self {
@@ -283,6 +304,8 @@ impl Value {
             Value::Str(_) => "string",
             Value::List(_) => "list",
             Value::Map(_) => "map",
+            Value::Array(_) => "array",
+            Value::Assoc(_) => "assoc",
             Value::Function(_) => "function",
         }
     }
@@ -296,6 +319,8 @@ impl Value {
             Value::Str(s) => !s.is_empty(),
             Value::List(l) => !l.is_empty(),
             Value::Map(m) => !m.is_empty(),
+            Value::Array(a) => a.borrow().iter().any(Option::is_some),
+            Value::Assoc(a) => !a.borrow().is_empty(),
             Value::Function(_) => true,
         }
     }
@@ -315,6 +340,17 @@ impl Value {
                 .collect::<Vec<_>>()
                 .join("\n"),
             Value::Map(_) => serde_json::to_string(&self.to_json()).unwrap_or_else(|_| "{}".into()),
+            Value::Array(items) => items
+                .borrow()
+                .first()
+                .and_then(|v| v.clone())
+                .unwrap_or_default(),
+            Value::Assoc(map) => map
+                .borrow()
+                .iter()
+                .find(|(k, _)| k == "0")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default(),
             Value::Function(func) => match &func.name {
                 Some(n) => format!("<fn {n}>"),
                 None => "<fn>".to_string(),
@@ -369,6 +405,23 @@ impl Value {
                 }
                 serde_json::Value::Object(map)
             }
+            Value::Array(items) => serde_json::Value::Array(
+                items
+                    .borrow()
+                    .iter()
+                    .map(|item| match item {
+                        Some(s) => serde_json::Value::String(s.clone()),
+                        None => serde_json::Value::Null,
+                    })
+                    .collect(),
+            ),
+            Value::Assoc(pairs) => {
+                let mut map = serde_json::Map::new();
+                for (k, v) in pairs.borrow().iter() {
+                    map.insert(k.clone(), serde_json::Value::String(v.clone()));
+                }
+                serde_json::Value::Object(map)
+            }
             Value::Function(_) => serde_json::Value::Null,
         }
     }
@@ -381,6 +434,17 @@ impl Value {
             Value::List(items) => Ok((**items).clone()),
             Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
             Value::Map(pairs) => Ok(pairs.iter().map(|(k, _)| Value::Str(k.clone())).collect()),
+            Value::Array(items) => Ok(items
+                .borrow()
+                .iter()
+                .filter_map(|v| v.clone())
+                .map(Value::Str)
+                .collect()),
+            Value::Assoc(pairs) => Ok(pairs
+                .borrow()
+                .iter()
+                .map(|(k, _)| Value::Str(k.clone()))
+                .collect()),
             other => Err(RshError::new(format!(
                 "cannot iterate over {}",
                 other.type_name()
@@ -465,6 +529,8 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::List(x), Value::List(y)) => {
             x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| values_equal(a, b))
         }
+        (Value::Array(x), Value::Array(y)) => *x.borrow() == *y.borrow(),
+        (Value::Assoc(x), Value::Assoc(y)) => *x.borrow() == *y.borrow(),
         (Value::Map(x), Value::Map(y)) => {
             x.len() == y.len()
                 && x.iter().all(|(k, v)| {

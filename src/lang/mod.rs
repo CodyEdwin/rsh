@@ -2,6 +2,7 @@
 //! evaluator and builtins.
 
 pub mod arith;
+pub mod arrays;
 pub mod ast;
 pub mod builtins;
 pub mod cmdline;

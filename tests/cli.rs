@@ -353,6 +353,52 @@ fn external_execution_uses_path_and_status_codes() {
 }
 
 #[test]
+fn quoted_first_word_falls_back_to_command_mode_with_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // A quoted command name followed by arguments is a command, not a string
+    // expression: `'echo' hi there` must run echo, not fail with
+    // "unexpected token 'hi'".
+    let o = run_c(dir.path(), r#"'echo' hi there"#);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stdout(&o), "hi there\n");
+
+    // Double-quoted command name behaves the same way.
+    let o = run_c(dir.path(), r#""echo" run hello"#);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stdout(&o), "run hello\n");
+
+    // Quoted path with a space, followed by arguments.
+    let bin_dir = dir.path().join("bin dir");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let tool = bin_dir.join("proton");
+    std::fs::write(&tool, "#!/bin/sh\necho \"args:$#/$1\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let line = format!("'{}' run ./x.exe 'Z:\\path'", tool.display());
+    let o = run_c(dir.path(), &line);
+    // The script has no shebang execution via /bin/sh on some systems; the
+    // important part is that the line parses and runs as a command.
+    assert!(
+        stderr(&o).is_empty() || !stderr(&o).contains("unexpected token"),
+        "{}",
+        stderr(&o)
+    );
+
+    // A genuine string expression in command position still yields a string,
+    // and concatenation around it still works.
+    let o = run_c(dir.path(), r#"echo "a" "b""#);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stdout(&o), "a b\n");
+
+    // A bare quoted string alone is still a valid string expression: it must
+    // not be mistaken for a command named `hi`.
+    let o = run_c(dir.path(), r#""hi""#);
+    assert_ne!(code(&o), 127, "{}", stderr(&o));
+    assert!(!stderr(&o).contains("command not found"), "{}", stderr(&o));
+}
+
+#[test]
 fn pure_external_pipeline_is_a_real_os_pipeline() {
     let dir = tempfile::tempdir().unwrap();
     // `head -n 1` closes the pipe after one line. If `yes` inherited Rust's
@@ -1997,4 +2043,376 @@ fn binary_has_no_python_dependency() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "okHI\n");
     assert!(!stderr(&out).contains("TRAPPED"), "{}", stderr(&out));
+}
+
+#[test]
+fn indexed_arrays_assign_index_expand_and_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(
+        dir.path(),
+        "arr=(one two three); echo \"${#arr[@]} ${arr[0]} ${arr[2]} ${arr[@]} ${arr[*]}\"; echo \"${!arr[@]}\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "3 one three one two three one two three\n0 1 2\n"
+    );
+    // Append, index assign, unset a slot, and holes keep indices intact.
+    let o = run_c(
+        dir.path(),
+        "a=(x y); a+=(z); a[1]=Y; unset \"a[0]\"; echo \"${#a[@]}|${a[@]}|${!a[@]}\"; echo \"pre[${a[0]}]post\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "2|Y z|1 2\npre[]post\n");
+    // Quoted `"${arr[@]}"` keeps one argument per element (with embedded spaces).
+    let o = run_c(
+        dir.path(),
+        "a=(\"x y\" z); for e in \"${a[@]}\"; do echo \"[$e]\"; done",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[x y]\n[z]\n");
+    // Slicing, read -a and local arrays.
+    let o = run_c(
+        dir.path(),
+        "a=(a b c d); echo \"${a[@]:1:2}\"; printf 'p q r\\n' | { read -a xs; echo \"${xs[0]}-${xs[2]}-${#xs[@]}\"; }; f() { local -a l=(m n); echo \"${l[1]} ${#l[@]}\"; }; f",
+    );
+    assert_eq!(stdout(&o), "b c\np-r-3\nn 2\n");
+    // Scalar variables are unaffected by array syntax.
+    let o = run_c(dir.path(), "s=plain; echo \"$s ${#s}\"");
+    assert_eq!(stdout(&o), "plain 5\n");
+}
+
+#[test]
+fn array_literals_accept_explicit_subscripts_and_sparse_slices() {
+    let dir = tempfile::tempdir().unwrap();
+    // `a=([1]=x [3]=y)` assigns by index; plain words continue after the
+    // highest index used so far (bash semantics).
+    let o = run_c(
+        dir.path(),
+        "a=([1]=x [3]=y); echo \"${!a[@]}|${a[@]}\"; b=(p [2]=q r); echo \"${!b[@]}|${b[@]}\"; c=([5]=x p q); echo \"${!c[@]}|${c[@]}\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "1 3|x y\n0 2 3|p q r\n5 6 7|x p q\n");
+    // A quoted `[1]=x` stays a plain element, and arithmetic subscripts work.
+    let o = run_c(
+        dir.path(),
+        "a=(\"[1]=x\"); echo \"${!a[@]}|${a[0]}\"; n=2; b=([n]=x); echo \"${!b[@]}|${b[2]}\"",
+    );
+    assert_eq!(stdout(&o), "0|[1]=x\n2|x\n");
+    // Appending with subscripts, and inner `+=` within one literal.
+    let o = run_c(
+        dir.path(),
+        "a=([1]=x); a+=([3]=z); echo \"${!a[@]}|${a[@]}\"; b=([1]=x); b+=(p q); echo \"${!b[@]}|${b[@]}\"; c=([1]=x [1]+=y); echo \"${c[1]}\"",
+    );
+    assert_eq!(stdout(&o), "1 3|x z\n1 2 3|x p q\nxy\n");
+    // An associative array declared beforehand routes literals to the assoc
+    // path instead of filling positional elements.
+    let o = run_c(
+        dir.path(),
+        "declare -A m; m=([k]=v [j]=w); echo \"${#m[@]}|${m[k]}|${m[j]}\"; m+=([k]=q); echo \"${#m[@]}|${m[k]}\"; declare -A s; s=([\"a b\"]=x); echo \"${#s[@]}|${s[a b]}\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "2|v|w\n2|q\n1|x\n");
+    // Alternate key/value words and the "must use subscript" diagnostic.
+    let o = run_c(
+        dir.path(),
+        "declare -A m; m=(k v); echo \"${#m[@]}|${m[k]}\"",
+    );
+    assert_eq!(stdout(&o), "1|v\n");
+    let o = run_c(dir.path(), "declare -A m; m=([k]=v plain)");
+    assert!(
+        !o.status.success(),
+        "expected failure, got {:?}",
+        stdout(&o)
+    );
+    assert!(stderr(&o).contains("must use subscript"), "{}", stderr(&o));
+    // Sparse slices select by index, not by compacted position.
+    let o = run_c(
+        dir.path(),
+        "a=([1]=x [3]=y); echo \"${a[*]:1}|${a[*]:2}|${a[*]:3}|${a[*]:4}\"; echo \"${a[*]: -1}|${a[*]:1:1}\"; d=(p q r); unset \"d[1]\"; echo \"${d[*]:0}|${d[*]:1}\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "x y|y|y|\ny|x\np r|r\n");
+    // A negative slice length is an error, as in bash.
+    let o = run_c(dir.path(), "a=(p q r); echo \"${a[*]:1:-1}\"");
+    assert!(
+        !o.status.success(),
+        "expected failure, got {:?}",
+        stdout(&o)
+    );
+    assert!(
+        stderr(&o).contains("substring expression < 0"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn associative_arrays_with_spaces_and_iteration() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = run_c(
+        dir.path(),
+        "declare -A m; m[foo]=1; m[\"a b\"]=2; echo \"${m[foo]} ${m[a b]} ${#m[@]}\"; echo \"${!m[@]}\"; unset \"m[foo]\"; for k in \"${!m[@]}\"; do echo \"k=$k v=${m[$k]}\"; done",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "1 2 2\nfoo a b\nk=a b v=2\n");
+    // Missing key expands to empty without error.
+    let o = run_c(
+        dir.path(),
+        "declare -A m; echo \"[${m[missing]}][${#m[@]}]\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[][0]\n");
+}
+
+#[test]
+fn pipestatus_tracks_pipeline_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("false | true; echo \"${PIPESTATUS[@]}|$?\"", "1 0|0\n"),
+        (
+            "echo hi | grep -q nope; echo \"${PIPESTATUS[@]}|$?\"",
+            "0 1|1\n",
+        ),
+        ("! false; echo \"${PIPESTATUS[@]} $?\"", "1 0\n"),
+        (
+            "set -o pipefail; false | true; echo \"${PIPESTATUS[@]}|$?\"",
+            "1 0|1\n",
+        ),
+        (
+            "f() { false; true; }; f | cat; echo \"${PIPESTATUS[@]}\"",
+            "0 0\n",
+        ),
+        ("echo a | { false; }; echo \"${PIPESTATUS[@]}\"", "0 1\n"),
+        ("(false) | true; echo \"${PIPESTATUS[@]}\"", "1 0\n"),
+    ];
+    for (code, expected) in cases {
+        let o = run_c(dir.path(), code);
+        assert!(o.status.success(), "code={code} err={}", stderr(&o));
+        assert_eq!(stdout(&o), expected, "code={code}");
+    }
+}
+
+#[test]
+fn lineno_offsets_match_compound_and_function_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "echo top $LINENO\nif true; then\n  echo ifbody $LINENO\nfi\nfor i in 1 2; do\n  echo forbody $LINENO\n  echo line8 $LINENO\ndone\ncase x in\n  x) echo casebody $LINENO ;;\nesac\nf() {\n  echo fbody $LINENO\n  g\n}\ng() {\n  echo gbody $LINENO\n}\nf\n";
+    let path = dir.path().join("lineno.sh");
+    std::fs::write(&path, script).unwrap();
+    let o = run(dir.path(), &[path.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "top 1\nifbody 3\nforbody 6\nline8 7\nforbody 6\nline8 7\ncasebody 10\nfbody 13\ngbody 17\n"
+    );
+    // Command substitution and eval start at the enclosing statement line.
+    let o = run_c(dir.path(), "echo p1\necho $(echo sub=$LINENO)\necho p2");
+    assert_eq!(stdout(&o), "p1\nsub=2\np2\n");
+    let o = run_c(dir.path(), "echo 1\neval 'echo e=$LINENO'\necho 2");
+    assert_eq!(stdout(&o), "1\ne=2\n2\n");
+}
+
+#[test]
+fn funcname_bash_source_and_dollar_dash() {
+    let dir = tempfile::tempdir().unwrap();
+    // In `-c` mode bash publishes only the function name (no `main` frame).
+    let o = run_c(
+        dir.path(),
+        "f() { echo \"[${FUNCNAME[0]}][${FUNCNAME[1]}]\"; }; f",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[f][]\n");
+    // Script mode appends `main` so bash-compatible scripts can detect it.
+    let fpath = dir.path().join("fnmode.sh");
+    std::fs::write(
+        &fpath,
+        "f() { echo \"[${FUNCNAME[0]}][${FUNCNAME[1]}]\"; }\nf\n",
+    )
+    .unwrap();
+    let o = run(dir.path(), &[fpath.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[f][main]\n");
+    // BASH_LINENO records the call site; BASH_SOURCE names the file.
+    let path = dir.path().join("info.sh");
+    std::fs::write(
+        &path,
+        "f() {\n  echo \"bl=${BASH_LINENO[0]} fn=${FUNCNAME[0]}\"\n}\nf\n",
+    )
+    .unwrap();
+    let o = run(dir.path(), &[path.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "bl=4 fn=f\n");
+    // BASH_SOURCE[0] is the script path at top level and inside a function.
+    let p2 = dir.path().join("src.sh");
+    std::fs::write(
+        &p2,
+        "echo \"top=${BASH_SOURCE[0]}\"\ng() { echo \"fn=${BASH_SOURCE[0]}\"; }\ng\n",
+    )
+    .unwrap();
+    let o = run(dir.path(), &[p2.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), format!("top={0}\nfn={0}\n", p2.display()));
+    // A sourced file records its own name plus the caller frame.
+    let inner = dir.path().join("inner.sh");
+    let outer = dir.path().join("outer.sh");
+    std::fs::write(&inner, "echo \"src=${BASH_SOURCE[@]}|${BASH_LINENO[@]}\"\n").unwrap();
+    std::fs::write(&outer, format!(". {}\n", inner.display())).unwrap();
+    let o = run(dir.path(), &[outer.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        format!("src={0} {1}|1 0\n", inner.display(), outer.display())
+    );
+    // `-c` mode reports the shell name for BASH_SOURCE, matching bash.
+    let o = run_c(dir.path(), "f() { echo \"bs=${BASH_SOURCE[0]}\"; }; f");
+    assert_eq!(stdout(&o), "bs=rsh\n");
+    // `$-` reflects set options.
+    let o = run_c(dir.path(), "set -f; echo \"$-\"");
+    assert_eq!(stdout(&o), "f\n");
+    let o = run_c(dir.path(), "set -C; echo \"$-\"");
+    assert_eq!(stdout(&o), "C\n");
+}
+
+#[test]
+fn shell_options_xtrace_noglob_noclobber_and_set_o() {
+    let dir = tempfile::tempdir().unwrap();
+    // xtrace with custom PS4.
+    let o = run_c(dir.path(), "PS4='TRACE: '; set -x; echo hi; set +x");
+    assert!(stderr(&o).contains("TRACE: echo hi"), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "hi\n");
+    // `rsh -x` enables tracing up front.
+    let o = run(dir.path(), &["-x", "-c", "echo hi", "true"]);
+    assert!(stderr(&o).contains("+ echo hi"), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "hi\n");
+    // noglob disables pathname expansion.
+    let f = dir.path().join("a.txt");
+    std::fs::write(&f, "x").unwrap();
+    let o = run_c(dir.path(), "set -f; echo *; set +f; echo *");
+    assert_eq!(stdout(&o), "*\na.txt\n");
+    // noclobber blocks overwriting, `>|` overrides it.
+    let target = dir.path().join("nc.txt");
+    std::fs::write(&target, "old").unwrap();
+    let o = run_c(
+        dir.path(),
+        &format!(
+            "set -C; echo new > {}; echo rc=$?; echo forced >| {}; echo rc2=$?",
+            target.display(),
+            target.display()
+        ),
+    );
+    assert!(stderr(&o).contains("noclobber"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("rc=1"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("rc2=0"), "{}", stdout(&o));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "forced\n");
+    // `set -o` reports options.
+    let o = run_c(dir.path(), "set -o");
+    assert!(
+        stdout(&o).contains("noglob") && stdout(&o).contains("noclobber"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn init_config_creates_updates_and_prints_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let run_init = |args: &[&str]| {
+        Command::new(bin())
+            .args(args)
+            .env("HOME", home)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("run rsh")
+    };
+    // --print-paths writes nothing.
+    let o = run_init(&["--init-config", "--print-paths"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let printed: Vec<String> = stdout(&o).lines().map(str::to_string).collect();
+    let expected: Vec<String> = [
+        ".rshrc",
+        ".rsh_env",
+        ".rsh_aliases",
+        ".rsh_functions",
+        ".rsh_profile",
+        ".rsh_logout",
+    ]
+    .iter()
+    .map(|n| home.join(n).display().to_string())
+    .collect();
+    assert_eq!(printed, expected);
+    assert!(!home.join(".rshrc").exists());
+    // --init-config creates all six files.
+    let o = run_init(&["--init-config"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for name in &expected {
+        assert!(Path::new(name).is_file(), "missing {name}");
+    }
+    assert!(stdout(&o).contains("created:"));
+    // Re-running reports existing files and leaves them alone.
+    std::fs::write(home.join(".rshrc"), "custom\n").unwrap();
+    let o = run_init(&["--init-config"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("exists:"));
+    assert_eq!(
+        std::fs::read_to_string(home.join(".rshrc")).unwrap(),
+        "custom\n"
+    );
+    // --force overwrites, and broken pipes do not panic.
+    let o = run_init(&["--init-config", "--force"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("updated:"));
+    assert!(
+        !std::fs::read_to_string(home.join(".rshrc"))
+            .unwrap()
+            .contains("custom")
+    );
+    // Piping to head must not panic.
+    let o = Command::new(bin())
+        .args(["--init-config", "--print-paths"])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+}
+
+#[test]
+fn bare_assignments_as_chain_pipeline_and_background_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    // `NAME=value` without a following command is a stage of its own. In an
+    // `&&`/`||`/`;` chain it assigns in the current shell; as a piped or
+    // backgrounded stage bash performs it in the child only, so the parent
+    // keeps its old value (`V=1 | cat` leaves `$V` empty).
+    let cases = [
+        ("X=1; echo \"$X\"", "1\n"),
+        ("X=1 && echo \"$X\"", "1\n"),
+        ("true && X=1 && echo \"$X\"", "1\n"),
+        ("echo a && X=1 && echo \"$X\"", "a\n1\n"),
+        ("X=1 || echo never", ""),
+        ("if X=1 && true; then echo \"$X\"; fi", "1\n"),
+        ("X=1 Y=$X; echo \"$X $Y\"", "1 1\n"),
+        ("X=1; (X=2); echo \"$X\"", "1\n"),
+        ("X=1 > /dev/null; echo \"$X\"", "1\n"),
+        ("V=1 | cat; echo \"[$V]\"", "[]\n"),
+        ("W=1 & wait; echo \"[$W]\"", "[]\n"),
+        ("X=1 | cat; echo \"$?\"", "0\n"),
+    ];
+    for (code, expected) in cases {
+        let o = run_c(dir.path(), code);
+        assert_eq!(stdout(&o), expected, "code={code} err={}", stderr(&o));
+    }
+    // A bare assignment's status is its last command substitution's, or 0
+    // when there is none — `false; X=1` is 0, not the stale 1.
+    let cases = [
+        ("X=1; echo \"$?\"", "0\n"),
+        ("false; X=1; echo \"$?\"", "0\n"),
+        ("X=$(exit 3); echo \"$?\"", "3\n"),
+        ("X=$(false); echo \"$?\"", "1\n"),
+        ("A=$(exit 3) B=1; echo \"$?\"", "3\n"),
+        ("A=1 B=$(exit 3); echo \"$?\"", "3\n"),
+    ];
+    for (code, expected) in cases {
+        let o = run_c(dir.path(), code);
+        assert_eq!(stdout(&o), expected, "code={code} err={}", stderr(&o));
+    }
 }

@@ -40,7 +40,10 @@ impl Shell {
 
     pub fn exec_program(&mut self, program: &Program, env: &EnvRef) -> Result<Flow, RshError> {
         let mut result = Value::Nil;
-        for stmt in &program.stmts {
+        for (idx, stmt) in program.stmts.iter().enumerate() {
+            if let Some(line) = program.lines.get(idx) {
+                self.current_line = *line;
+            }
             match self.exec_stmt(stmt, env)? {
                 Flow::Normal(v) => result = v,
                 other => return Ok(other),
@@ -80,14 +83,83 @@ impl Shell {
                 env.borrow_mut().assign(name, value);
                 Ok(Flow::Normal(Value::Nil))
             }
+            Stmt::ArrayAssign {
+                name,
+                index,
+                append,
+                words,
+                value,
+                span,
+            } => {
+                if let Some(index) = index {
+                    let value = value.clone().unwrap_or_default();
+                    crate::lang::arrays::assign_element(
+                        self, env, name, index, &value, *append, *span,
+                    )?;
+                } else {
+                    crate::lang::arrays::assign_literal(self, env, name, *append, words, *span)?;
+                }
+                Ok(Flow::Normal(Value::Nil))
+            }
+            Stmt::ArrayDecl {
+                name,
+                assoc,
+                local,
+                global,
+                append,
+                words,
+                span,
+            } => {
+                let target = if *local {
+                    let Some(frame) = self.local_frames.last().cloned() else {
+                        return Err(RshError::at("local: can only be used in a function", *span));
+                    };
+                    frame
+                } else if *global {
+                    env.clone()
+                } else if self.function_depth > 0 {
+                    self.local_frames
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| env.clone())
+                } else {
+                    env.clone()
+                };
+                if *global {
+                    let value = if *assoc {
+                        crate::lang::arrays::new_assoc()
+                    } else {
+                        crate::lang::arrays::new_indexed()
+                    };
+                    target.borrow_mut().define_global(name, value);
+                } else {
+                    crate::lang::arrays::declare_in(&target, name, *assoc, false);
+                }
+                if *assoc {
+                    crate::lang::arrays::assign_assoc_literal(
+                        self, &target, name, *append, words, *span,
+                    )?;
+                } else {
+                    crate::lang::arrays::assign_literal(
+                        self, &target, name, *append, words, *span,
+                    )?;
+                }
+                Ok(Flow::Normal(Value::Nil))
+            }
             Stmt::ShellAssign { name, word, .. } => {
+                self.last_subst_status = None;
                 let value = crate::exec::expand::expand_target(self, env, &word.raw, word.span)?;
+                crate::exec::xtrace_line(self, &format!("{name}={value}"));
                 let mut scope = env.borrow_mut();
                 if scope.in_function_scope() {
                     scope.assign_shell(name, Value::Str(value));
                 } else {
                     scope.assign(name, Value::Str(value));
                 }
+                drop(scope);
+                // bash: a bare assignment's status is its last command
+                // substitution's, or 0 when there is none.
+                self.last_status = self.last_subst_status.take().unwrap_or(0);
                 Ok(Flow::Normal(Value::Nil))
             }
             Stmt::ParenWord { name, span } => {
@@ -102,7 +174,10 @@ impl Shell {
             Stmt::ShellFn { name, body, .. } => {
                 self.functions.insert(
                     name.clone(),
-                    crate::shell::ShellFunction { body: body.clone() },
+                    crate::shell::ShellFunction {
+                        body: body.clone(),
+                        source: self.source_name.clone(),
+                    },
                 );
                 Ok(Flow::Normal(Value::Nil))
             }
@@ -601,6 +676,11 @@ impl Shell {
                     i += 2;
                     continue;
                 }
+                if next == '-' {
+                    out.push_str(&self.option_flags());
+                    i += 2;
+                    continue;
+                }
                 if next == '!' {
                     out.push_str(
                         &self
@@ -643,7 +723,9 @@ impl Shell {
                         j += 1;
                     }
                     let name: String = chars[i + 1..j].iter().collect();
-                    let value = if let Some(v) = env.borrow().get(&name) {
+                    let value = if name == "LINENO" {
+                        self.current_line.to_string()
+                    } else if let Some(v) = env.borrow().get(&name) {
                         v.to_text()
                     } else if name == "BASHPID" {
                         std::process::id().to_string()

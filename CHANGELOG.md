@@ -3,6 +3,80 @@
 All notable user-visible changes are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.6.0 — 2027-01-01
+
+Bash data and diagnostics release: indexed and associative arrays,
+`PIPESTATUS`, introspection variables, shell options and `--init-config`.
+
+- **Indexed arrays:** `arr=(one two)` literals, `arr+=(...)` append,
+  `arr[i]=value` / `arr[i]+=value` (integer arithmetic indices, negative
+  indices from the end, `arr[4]=x` past the end), `unset 'arr[i]'` (leaves a
+  hole that `${#arr[@]}` and `${!arr[@]}` exclude), `${arr[i]}`,
+  `${arr[@]}` / `${arr[*]}`, quoted `"${arr[@]}"` expanding one word per
+  element (an empty array expands to zero words), `${#arr[@]}`,
+  `${#arr[i]}`, `${!arr[@]}`/`${!arr[*]}`, slicing `${arr[@]:off[:len]}`
+  (by index, so sparse arrays keep their gaps; negative offsets/lengths), `${arr[@]/pat/rep}` / `${arr[@]//pat/rep}`,
+  pattern removal `${arr[@]#pat}` / `##` / `%` / `%%`, and the
+  `${arr[@]:-x}` / `:+x` empty-array forms. `read -a NAME` fills an array
+  from a line, `local -a`, `declare -a`, `typeset`, `declare -p` and
+  `for e in "${arr[@]}"` work; scalar variables are unchanged. Array literals
+  accept explicit subscripts: `a=([1]=x [3]=y)`, `b=(p [2]=q r)` and
+  `a+=([2]=z)`, with plain words continuing after the highest index used so
+  far, plus inner `+=` elements (`a=([1]+=x)`).
+- **Associative arrays:** `declare -A map` (also `-g`, `-A map=([k]=v ...)`,
+  `local -A`), `map[key]=value` with keys containing spaces/quotes,
+  `${map[key]}`, `${#map[@]}`, `${!map[@]}` key iteration,
+  `unset 'map[key]'`, and empty values (`map[k]=`). Subscripted literals on an
+  already-declared associative array (`declare -A m; m=([k]=v [j]=w)`,
+  `m+=([z]=q)`) fill keys rather than positional elements, including quoted
+  keys (`m=(["a b"]=x)`) and bash's alternating key/value literal form. A
+  subscripted assignment to an undeclared variable creates an indexed array,
+  matching bash.
+- **`PIPESTATUS`:** per-stage exit statuses for pure external, mixed/value,
+  builtin, subshell, brace-group and function pipelines; updated for
+  background pipelines and `! cmd` (which inverts `$?` while `PIPESTATUS`
+  keeps the real stage statuses). `${PIPESTATUS[@]}`, `${PIPESTATUS[i]}` and
+  `${#PIPESTATUS[@]}` are ordinary array accesses; any following command
+  resets it, as in bash.
+- **Introspection variables:** `LINENO` with accurate offsets at top level,
+  in `if`/`for`/`while`/`case`/brace/subshell bodies, inside functions and
+  for nested functions, with assignments anchored at the statement line, and
+  inherited by `$(...)`, backticks and `eval`. `FUNCNAME`, `BASH_SOURCE` and
+  `BASH_LINENO` are innermost-first arrays; script mode (`$0` names a file)
+  records a `main` frame and the file name, while `-c`/stdin/interactive keep
+  no `main` frame and empty arrays at top level, matching bash. `source`
+  pushes a frame (file, caller line). `$-` reports enabled options in bash's
+  canonical order (`e`, `f`, `i`, `u`, `x`, `C`).
+- **Shell options:** `set -x` / `set +x` command tracing to stderr with an
+  expanded `PS4` (default `+ `), including assignments and pipelines;
+  `rsh -x` / `rsh -xc CODE` enable tracing from the first statement.
+  `set -f` / `set +f` / `set -o noglob` disable pathname expansion.
+  `set -C` / `set +C` / `set -o noclobber` refuse to overwrite an existing
+  regular file with `>` (status 1, file untouched, `>>` unaffected), and
+  `>|` overrides noclobber for one redirection. `set -o` prints
+  `errexit`/`nounset`/`pipefail`/`xtrace`/`noglob`/`noclobber` on or off, and
+  combined short flags (`set -fCu`, `set -eu`) work.
+- **`rsh --init-config`:** creates any missing `~/.rshrc`, `~/.rsh_env`,
+  `~/.rsh_aliases`, `~/.rsh_functions`, `~/.rsh_profile` and `~/.rsh_logout`
+  from commented templates, printing `created:` / `exists:` / `updated:`
+  per file; `--force` overwrites, `--print-paths` prints the managed paths
+  without writing anything. It refuses to combine with `-c`, a script
+  argument, stdin or `-n`.
+- **Fixes:** declaration builtins (`export`, `local`, `declare`, `typeset`)
+  expand `NAME=value` arguments in assignment context without word splitting;
+  empty `m[k]=` array element assignments are accepted; value-pipeline
+  expression stages record their status for `PIPESTATUS`.
+- **Tests and docs:** new matrices `15_arrays.sh` (135 cases),
+  `16_introspection.sh` (75) and `17_options.sh` (61) — 17 matrices, 1223
+  cases total; `diffcheck.sh` covers arrays/introspection/options (101 cases)
+  and `fuzzcheck.sh` runs 860+ malformed/prefix-truncated inputs. New Rust
+  CLI tests for arrays, `PIPESTATUS`, introspection, options and
+  `--init-config`. README documents arrays, introspection, options and
+  `--init-config`.
+- **Deferred to 1.7.0:** signal-trap dispatch, `case` fallthrough (`;&`/`;;&`),
+  and the remaining parameter expansions (`${v^^}`, `${v,,}`, `${var@Q}`,
+  `${!var}`, including on array elements).
+
 ## 1.5.0 — 2026-12-31
 
 Major compatibility and AI-ergonomics release: subshells, groups, functions,

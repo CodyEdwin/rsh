@@ -32,6 +32,12 @@ fn err(message: impl Into<String>, span: Span, incomplete: bool) -> ParseError {
 
 /// Parse one command-line statement (everything after top-level `;` splitting).
 pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
+    parse_command_line_at(src, 1)
+}
+
+/// Like `parse_command_line`, but the first line of `src` is reported as
+/// `base_line` (for `$LINENO` inside subshells, brace groups and compounds).
+pub fn parse_command_line_at(src: &str, base_line: usize) -> Result<CommandLine, ParseError> {
     let (head, heredocs) = crate::lang::posix::extract_heredocs(src)?;
     let mut heredocs: std::collections::VecDeque<crate::lang::posix::Heredoc> =
         heredocs.into_iter().collect();
@@ -52,7 +58,8 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
 
     macro_rules! finish_stage {
         ($end:expr) => {{
-            let seg = src[stage_start..$end].trim();
+            let raw = &src[stage_start..$end];
+            let seg = raw.trim();
             if seg.is_empty() {
                 return Err(err(
                     "expected a command",
@@ -60,7 +67,13 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
                     true,
                 ));
             }
-            stages.push(parse_stage(seg, &mut heredocs)?);
+            let lead = raw.len() - raw.trim_start().len();
+            let line = base_line
+                + src[..(stage_start + lead).min(len)]
+                    .bytes()
+                    .filter(|b| *b == b'\n')
+                    .count();
+            stages.push(parse_stage(seg, &mut heredocs, line)?);
         }};
     }
     macro_rules! finish_item {
@@ -228,6 +241,11 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
                 i += 1;
             }
             b'|' if depth <= 0 => {
+                if i > 0 && bytes[i - 1] == b'>' {
+                    // `>|` noclobber override, not a pipe separator.
+                    i += 1;
+                    continue;
+                }
                 if bytes.get(i + 1) == Some(&b'|') {
                     // logical OR
                     finish_stage!(i);
@@ -297,7 +315,14 @@ pub fn parse_command_line(src: &str) -> Result<CommandLine, ParseError> {
             return Err(err("empty command", Span::new(0, len), false));
         }
     } else {
-        stages.push(parse_stage(tail, &mut heredocs)?);
+        let raw_tail = &src[stage_start..];
+        let tail_lead = raw_tail.len() - raw_tail.trim_start().len();
+        let tail_line = base_line
+            + src[..(stage_start + tail_lead).min(len)]
+                .bytes()
+                .filter(|b| *b == b'\n')
+                .count();
+        stages.push(parse_stage(tail, &mut heredocs, tail_line)?);
         finish_item!(false);
     }
 
@@ -593,12 +618,19 @@ pub(crate) fn find_matching_paren(src: &str, open: usize) -> Option<usize> {
 fn parse_stage(
     seg: &str,
     heredocs: &mut std::collections::VecDeque<crate::lang::posix::Heredoc>,
+    base_line: usize,
 ) -> Result<Stage, ParseError> {
     // Subshell / brace group / POSIX compound stage with optional negation.
     let trimmed = seg.trim_start();
     let lead_ws = seg.len() - trimmed.len();
     let mut rest = trimmed;
     let mut rest_lead = lead_ws;
+    let newlines = |upto: usize| {
+        seg[..upto.min(seg.len())]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count()
+    };
     let mut negated = false;
     if let Some(after_bang) = trimmed.strip_prefix('!') {
         if after_bang.starts_with(char::is_whitespace) {
@@ -623,7 +655,10 @@ fn parse_stage(
             ));
         };
         let inner = &seg[rest_lead + 1..close];
-        let body = crate::lang::parser::parse_program_commands(inner)?;
+        let body = crate::lang::parser::parse_program_commands_at(
+            inner,
+            base_line + newlines(rest_lead + 1),
+        )?;
         if body.stmts.is_empty() {
             return Err(err(
                 "empty subshell: expected a command inside '( ... )'",
@@ -653,7 +688,10 @@ fn parse_stage(
             ));
         };
         let inner = &seg[rest_lead + 1..close];
-        let body = crate::lang::parser::parse_program_commands(inner)?;
+        let body = crate::lang::parser::parse_program_commands_at(
+            inner,
+            base_line + newlines(rest_lead + 1),
+        )?;
         if body.stmts.is_empty() {
             return Err(err(
                 "empty brace group: expected a command inside '{ ...; }'",
@@ -675,7 +713,7 @@ fn parse_stage(
         });
     }
     if crate::lang::posix::is_compound_statement(rest) {
-        let stmt = crate::lang::posix::parse_compound(rest)?;
+        let stmt = crate::lang::posix::parse_compound_at(rest, base_line + newlines(rest_lead))?;
         return Ok(Stage::Compound {
             stmt: Box::new(stmt),
             negated,
@@ -1000,6 +1038,8 @@ fn redir_at(seg: &str, i: usize) -> Option<(RedirKind, usize)> {
         Some((RedirKind::Heredoc, 3))
     } else if rest.starts_with("<<") {
         Some((RedirKind::Heredoc, 2))
+    } else if rest.starts_with(">|") {
+        Some((RedirKind::Clobber, 2))
     } else if rest.starts_with(">>") {
         Some((RedirKind::Append, 2))
     } else if rest.starts_with('>') {

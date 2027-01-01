@@ -62,18 +62,24 @@ execution backend for ordinary commands.
 - `src/rc.rs` — rsh-native startup/logout loading: `/etc/rsh/rsh_profile`
   (login), `rsh_env`, `rsh_aliases`, `rsh_functions`, `rshrc`; `~/.rsh_profile`
   (login), `~/.rsh_env`, `~/.rsh_aliases`, `~/.rsh_functions`, `~/.rshrc`,
-  legacy names, `~/.config/rsh/rc.d/*.rsh`; login-only `rsh_logout`.
-- `src/shell.rs` — `Shell` state: environment, aliases, shell functions,
-  function/local frames, status, jobs, prompt config, output capture,
-  process-substitution descriptors, return/deferred flow.
+  legacy names, `~/.config/rsh/rc.d/*.rsh`; login-only `rsh_logout`. Also
+  owns the `--init-config` templates (create/`--force`/`--print-paths`).
+- `src/shell.rs` — `Shell` state: environment, arrays, aliases, shell
+  functions, function/local frames, status, `PIPESTATUS`, introspection stacks
+  (`FUNCNAME`/`BASH_SOURCE`/`BASH_LINENO`), options (`errexit`, `nounset`,
+  `pipefail`, `xtrace`, `noglob`, `noclobber`), jobs, prompt config, output
+  capture, process-substitution descriptors, return/deferred flow.
 - `src/lang/` — `ast`, `lexer`, `parser` (completeness shared with the editor),
   `posix` (heredoc extraction and bash compound-command parsing into native
-  AST nodes, statement splitting), `arith` (`$((...))` integer arithmetic),
+  AST nodes, statement splitting with base-line propagation for `LINENO`),
+  `arith` (`$((...))` integer arithmetic),
   `test` (`test`/`[`/`[[` evaluator incl. `=~`), `regex` (POSIX ERE FFI via
-  `regcomp`/`regexec`), `cmdline` (shell words, redirections, pipelines,
-  `&&`/`||`/`&`, subshell/brace/compound stage parsing), `value` (values,
-  functions, lexical environments with function-frame dynamic assignment),
-  `eval`, `builtins`.
+  `regcomp`/`regexec`), `cmdline` (shell words, redirections incl. `>|`,
+  pipelines, `&&`/`||`/`&`, subshell/brace/compound stage parsing),
+  `value` (`Value::Array`/`Value::Assoc`, functions, lexical environments with
+  function-frame dynamic assignment), `arrays` (indexed/associative array
+  storage, assign, unset, slicing and subscript resolution), `eval`,
+  `builtins`.
 - `src/exec/` — `mod` (planning, external spawn, pure external and value
   pipelines, subshell/brace/compound/function stages, redirections,
   OwnedFd-based fd duplication), `expand` (quotes, variables,
@@ -136,15 +142,43 @@ execution backend for ordinary commands.
   expansion), while `NAME = expr` remains an rsh expression assignment.
   Conditions of POSIX compounds run with `errexit` temporarily disabled;
   `last_status` follows bash semantics for loops/branches.
+- Arrays live in `src/lang/arrays.rs` as `Value::Array` (indexed, possibly
+  sparse) and `Value::Assoc`. Assignments to an undeclared subscripted name
+  create an indexed array; `declare -A` makes it associative. Quoted
+  `"${arr[@]}"` expands one word per element and an empty array expands to
+  zero words; unquoted `"${arr[@]}"`/`${arr[*]}` joining follows bash. Lazily
+  materialized `PIPESTATUS` is an ordinary array, reset by the next command.
+- `LINENO` offsets come from base lines threaded through
+  `parse_program_commands_at`/`posix::parse_compound_at`/`cmdline::parse_stage`
+  and `Parser::with_base`; `FUNCNAME`/`BASH_SOURCE`/`BASH_LINENO` are pushed by
+  `Shell::enter_script_frame`/function calls/`source`, innermost first. `$-`
+  derives from `Shell::option_flags()` in bash's canonical order.
+- Shell options (`xtrace`, `noglob`, `noclobber`, `errexit`, `nounset`,
+  `pipefail`) live on `Shell`; tracing goes through `xtrace_line` with a
+  `PS4`-expanded prefix. `>|` is `RedirKind::Clobber` and bypasses
+  noclobber for one redirection, and `cmdline`'s splitter must not treat the
+  `|` in `>|` as a pipeline separator.
 - `[[ ... ]]` parsing is opaque to splitters/case/paren/brace matchers
   (`cmdline::skip_double_bracket`) so regex parentheses, `|`, `&&` and quoted
   `]]` do not confuse shell parsing. Quoted regex RHS is escaped to a literal
   ERE; unquoted `\+`/`\.` escapes are preserved for regex; captures are
   stored as a list in `BASH_REMATCH` and indexed via `${BASH_REMATCH[N]}`.
-- Errors must teach: unsupported bash constructs (arrays, `case` fallthrough,
-  bash-only builtins such as `declare`/`shopt`, unsupported `${...}` forms)
-  return a message/hint pointing at the rsh equivalent or `bash -c '...'`;
-  never silently pass unexpanded `$(...)`/`${...}` text through to commands.
+- Arrays live in `shell` as `Value::Array` (sparse `Vec<Option<String>>`) and
+  `Value::Assoc` (ordered key/value pairs) behind `Rc<RefCell<..>>`, so
+  expansion and assignment share one copy. Subscript assignment to an
+  undeclared name creates an indexed array; `unset 'a[i]'` leaves a hole that
+  `${#a[@]}`/`${!a[@]}` skip; quoted `"${a[@]}"` expands one word per element
+  and an empty array expands to zero words. `PIPESTATUS` is set by
+  `exec::set_pipestatus`/`sync_pipestatus` for every pipeline shape and cleared
+  by the next command. `LINENO` comes from a base-line offset threaded through
+  `parse_program_commands_at`/`posix::parse_compound_at`/`Parser::with_base`,
+  and assignment statements anchor at the statement's end line (bash
+  behaviour). Introspection frames push `main` only in script mode.
+- Errors must teach: unsupported bash constructs (`case` fallthrough,
+  `shopt`, deferred expansions such as `${v^^}`/`${var@Q}`, signal-trap
+  dispatch) return a message/hint pointing at the rsh equivalent or
+  `bash -c '...'`; never silently pass unexpanded `$(...)`/`${...}` text
+  through to commands.
 
 ## Release
 

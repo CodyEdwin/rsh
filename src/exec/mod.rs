@@ -87,6 +87,14 @@ pub enum PlannedStage {
         redirs: Vec<PlannedRedir>,
         env: Vec<(String, String)>,
     },
+    /// A command stage that is nothing but `NAME=value` words. Bash assigns
+    /// these to the shell itself (`X=1 && ...`, `X=1 | cat`, `X=1 &`), unlike a
+    /// true prefix assignment which needs a command word. Each pair is
+    /// `(name, raw value)`, expanded when the stage actually runs.
+    Assign {
+        pairs: Vec<(String, String)>,
+        redirs: Vec<PlannedRedir>,
+    },
 }
 
 /// Resolve a command name against PATH and check execute permission.
@@ -192,6 +200,14 @@ pub fn plan_redirs(
             }
             _ => {
                 let target = expand_target(shell, env, &redir.target.raw, redir.target.span)?;
+                if shell.noclobber
+                    && matches!(redir.kind, RedirKind::Write | RedirKind::WriteBoth)
+                    && std::path::Path::new(&target).exists()
+                {
+                    return Err(RshError::new(format!(
+                        "{target}: cannot overwrite existing file (noclobber)"
+                    )));
+                }
                 redirs.push(PlannedRedir {
                     kind: redir.kind,
                     target,
@@ -217,18 +233,39 @@ fn plan_command_stage(
     // to this command (external env or a temporary lexical binding for
     // builtins), never to the shell itself.
     let mut env_overrides: Vec<(String, String)> = Vec::new();
-    while let Some((name, value_raw)) = words.first().and_then(|w| split_env_assignment(&w.raw)) {
-        let span = words[0].span;
-        let name = name.to_string();
-        let value_raw = value_raw.to_string();
-        let expanded = expand::expand_word(shell, env, &value_raw, span)?;
-        env_overrides.push((name, expanded.text));
-        words.remove(0);
+    // Leading `NAME=value` words. When they are the *entire* stage (`X=1`,
+    // `Y=$(cmd)` as a chain item, pipeline stage or background command) bash
+    // assigns them to the shell itself, so they become an `Assign` stage with
+    // values expanded when it runs. Otherwise they are prefix assignments that
+    // apply only to this one command.
+    let mut leading: Vec<(String, String)> = Vec::new();
+    let mut idx = 0usize;
+    while let Some((name, value_raw)) = words.get(idx).and_then(|w| split_env_assignment(&w.raw)) {
+        leading.push((name.to_string(), value_raw.to_string()));
+        idx += 1;
     }
+    let bare_assigns = if idx > 0 && idx == words.len() {
+        // The whole stage is assignments: a shell assignment, not a prefix.
+        words.clear();
+        leading
+    } else {
+        for (i, (name, raw)) in leading.into_iter().enumerate() {
+            let span = words[i].span;
+            let expanded = expand::expand_word(shell, env, &raw, span)?;
+            env_overrides.push((name, expanded.text));
+        }
+        words.drain(0..idx);
+        Vec::new()
+    };
     if words.is_empty() {
-        return Err(RshError::new(
-            "assignment prefix without a command (use `NAME=value` alone to set a variable)",
-        ));
+        // `NAME=value` (or several) with no command: a shell assignment stage.
+        // Bash performs it in the current shell, except when the stage is piped
+        // or backgrounded, where it runs in a child and the parent is unchanged.
+        let redirs = plan_redirs(shell, env, &cmd.redirs)?;
+        return Ok(PlannedStage::Assign {
+            pairs: bare_assigns,
+            redirs,
+        });
     }
 
     // Interactive-style alias expansion, with a recursion guard.
@@ -268,6 +305,13 @@ fn plan_command_stage(
     // `[[ ... ]]` operands undergo expansion but no word splitting or pathname
     // globbing, so `[[ $x == a* ]]` matches the pattern even if `a*` files exist.
     let double_bracket = words.first().is_some_and(|w| w.raw == "[[");
+    // Declaration builtins (`export`, `local`, `declare`, `typeset`) expand
+    // their arguments in assignment context: `NAME=value` keeps the expanded
+    // value whole (no word splitting, no globbing), like bash does.
+    let declaration_builtin = matches!(
+        words.first().map(|w| w.raw.as_str()),
+        Some("export" | "local" | "declare" | "typeset")
+    );
     let mut previous_raw = String::new();
     for word in &words {
         if !double_bracket && is_block_word(&word.raw) && word.raw.trim() != "{}" {
@@ -289,6 +333,8 @@ fn plan_command_stage(
                 word.raw.clone()
             };
             vec![expand_target(shell, env, &raw, word.span)?]
+        } else if declaration_builtin && split_env_assignment(&word.raw).is_some() {
+            vec![expand_target(shell, env, &word.raw, word.span)?]
         } else {
             expand_word_to_args(shell, env, &word.raw, word.span)?
         };
@@ -414,6 +460,30 @@ fn split_env_assignment(raw: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Perform a bare `NAME=value` stage (`X=1 && ...`, `X=1 | cmd`, `X=1 &`) in
+/// the current shell. Each value expands at run time, left to right, so
+/// `A=1 B=$A` sees `A`; the right-hand side is never split or globbed.
+pub(crate) fn run_assign_stage(
+    shell: &mut Shell,
+    env: &EnvRef,
+    pairs: &[(String, String)],
+) -> Result<(), RshError> {
+    // bash: a bare assignment's status is its last command substitution's, or
+    // 0 when there is none (`false; X=1` is 0, `X=$(exit 3)` is 3).
+    shell.last_subst_status = None;
+    for (name, raw) in pairs {
+        let value = crate::exec::expand::expand_target(shell, env, raw, Span::default())?;
+        let mut scope = env.borrow_mut();
+        if scope.in_function_scope() {
+            scope.assign_shell(name, Value::Str(value));
+        } else {
+            scope.assign(name, Value::Str(value));
+        }
+    }
+    shell.last_status = shell.last_subst_status.take().unwrap_or(0);
+    Ok(())
+}
+
 fn plan_pipeline(
     shell: &mut Shell,
     env: &EnvRef,
@@ -449,6 +519,79 @@ fn plan_pipeline(
     Ok(planned)
 }
 
+/// Reconstruct a readable command string for `set -x` tracing.
+fn trace_stage_text(stage: &PlannedStage) -> String {
+    match stage {
+        PlannedStage::External(ext) => display_argv(&ext.argv),
+        PlannedStage::Builtin { name, args, .. } => {
+            let mut words = vec![name.clone()];
+            words.extend(args.iter().cloned());
+            words.join(" ")
+        }
+        PlannedStage::Function { name, args, .. } => {
+            let mut words = vec![name.clone()];
+            words.extend(args.iter().cloned());
+            words.join(" ")
+        }
+        PlannedStage::Subshell { .. } => "( ... )".to_string(),
+        PlannedStage::Brace { .. } => "{ ...; }".to_string(),
+        PlannedStage::Compound(_) => "(compound)".to_string(),
+        PlannedStage::Assign { pairs, .. } => pairs
+            .iter()
+            .map(|(name, raw)| format!("{name}={raw}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        PlannedStage::Expr(_) => "<expr>".to_string(),
+    }
+}
+
+/// Emit one `set -x` trace line (with PS4 expansion) to stderr.
+pub(crate) fn xtrace_line(shell: &mut Shell, text: &str) {
+    if !shell.xtrace {
+        return;
+    }
+    let raw_ps4 = shell
+        .env
+        .borrow()
+        .get("PS4")
+        .map(|v| v.to_text())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "+ ".to_string());
+    let env = shell.env.clone();
+    let ps4 = crate::exec::expand::expand_target(shell, &env, &raw_ps4, Span::default())
+        .unwrap_or_else(|_| raw_ps4.clone());
+    eprintln!("{ps4}{text}");
+}
+
+/// Emit a `set -x` trace line for a planned pipeline to stderr.
+fn trace_pipeline(shell: &mut Shell, planned: &[PlannedStage]) {
+    if !shell.xtrace {
+        return;
+    }
+    let text = planned
+        .iter()
+        .map(trace_stage_text)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    xtrace_line(shell, &text);
+}
+
+/// Store the per-stage pipeline statuses in the `PIPESTATUS` shell array.
+fn set_pipestatus(shell: &mut Shell, statuses: &[i32]) {
+    shell.last_pipestatus = statuses.to_vec();
+    let value = Value::array(statuses.iter().map(|s| s.to_string()).collect());
+    shell.env.borrow_mut().define_global("PIPESTATUS", value);
+}
+
+fn sync_pipestatus(shell: &mut Shell) {
+    let statuses = if shell.last_pipestatus.is_empty() {
+        vec![shell.last_status]
+    } else {
+        shell.last_pipestatus.clone()
+    };
+    set_pipestatus(shell, &statuses);
+}
+
 /// Execute a parsed command line (a chain of pipelines joined by `&&`/`||`,
 /// possibly backgrounded). Command failures are reported and recorded in
 /// `shell.last_status`; they do not abort the surrounding script.
@@ -479,10 +622,12 @@ pub fn execute_command_line(
             Err(e) => {
                 shell.cleanup_process_substitutions();
                 report_and_status(shell, e);
+                set_pipestatus(shell, &[shell.last_status]);
                 last_value = Value::Nil;
                 continue;
             }
         };
+        trace_pipeline(shell, &planned);
         // A brace group or compound used alone (not piped/backgrounded) runs
         // in the current shell so variables, cwd and loop/return state persist.
         let mut direct_result: Option<Result<Value, RshError>> = None;
@@ -493,6 +638,7 @@ pub fn execute_command_line(
                 PlannedStage::Brace { .. }
                     | PlannedStage::Compound(_)
                     | PlannedStage::Function { .. }
+                    | PlannedStage::Assign { .. }
             )
         {
             let stage = planned.remove(0);
@@ -527,9 +673,16 @@ pub fn execute_command_line(
                     )?;
                     Ok(Value::Nil)
                 }),
+                PlannedStage::Assign { pairs, redirs } => {
+                    with_planned_redirected_std(shell, &redirs, |shell| {
+                        run_assign_stage(shell, env, &pairs)?;
+                        Ok(Value::Nil)
+                    })
+                }
                 _ => unreachable!("checked above"),
             });
             shell.cleanup_process_substitutions();
+            shell.last_pipestatus = vec![shell.last_status];
         }
         let all_process = planned.iter().all(|s| {
             matches!(
@@ -539,6 +692,7 @@ pub fn execute_command_line(
                     | PlannedStage::Brace { .. }
                     | PlannedStage::Compound(_)
                     | PlannedStage::Function { .. }
+                    | PlannedStage::Assign { .. }
             )
         });
         if item.background {
@@ -548,6 +702,7 @@ pub fn execute_command_line(
                     "rsh: background '&' is only supported for external commands and subshells"
                 );
                 shell.last_status = 1;
+                set_pipestatus(shell, &[1]);
                 last_value = Value::Nil;
                 continue;
             }
@@ -560,11 +715,16 @@ pub fn execute_command_line(
                 }
             }
             shell.cleanup_process_substitutions();
+            if shell.last_pipestatus.is_empty() {
+                shell.last_pipestatus = vec![shell.last_status];
+            }
+            sync_pipestatus(shell);
             if shell.exit_requested.is_some() {
                 break;
             }
             continue;
         }
+        let had_direct = direct_result.is_some();
         let result = if let Some(r) = direct_result {
             r
         } else if all_process {
@@ -587,13 +747,24 @@ pub fn execute_command_line(
             }
             Err(e) => {
                 report_and_status(shell, e);
+                if shell.last_pipestatus.is_empty() {
+                    shell.last_pipestatus = vec![shell.last_status];
+                }
                 last_value = Value::Nil;
             }
         }
-        // `! cmd`: invert the pipeline's exit status (bash semantics).
+        if had_direct {
+            shell.last_pipestatus = vec![shell.last_status];
+        }
+        if shell.last_pipestatus.is_empty() {
+            shell.last_pipestatus = vec![shell.last_status];
+        }
+        // `! cmd`: invert the pipeline's exit status (bash semantics); the
+        // PIPESTATUS array keeps the underlying pipeline's statuses.
         if item.pipeline.negated && shell.exit_requested.is_none() {
             shell.last_status = i32::from(shell.last_status == 0);
         }
+        sync_pipestatus(shell);
         shell.cleanup_process_substitutions();
         if shell.exit_requested.is_some()
             || shell.loop_action.is_some()
@@ -614,10 +785,9 @@ fn report_command_error(e: impl std::fmt::Display) {
 pub fn command_not_found_text(name: &str) -> String {
     let mut text = format!("rsh: command not found: {name}\n");
     let hint = match name {
-        "declare" | "typeset" | "local" | "readonly" | "shopt" | "let" | "mapfile"
-        | "readarray" | "pushd" | "popd" | "dirs" | "caller" | "enable" | "complete"
-        | "compgen" | "coproc" | "builtin" | "hash" | "umask" | "ulimit" | "suspend" | "logout"
-        | "time" => Some(format!(
+        "readonly" | "shopt" | "let" | "mapfile" | "readarray" | "pushd" | "popd" | "dirs"
+        | "caller" | "enable" | "complete" | "compgen" | "coproc" | "builtin" | "hash"
+        | "umask" | "ulimit" | "suspend" | "logout" | "time" => Some(format!(
             "'{name}' is a bash builtin/keyword that rsh does not implement; use the rsh equivalent or run it via: bash -c '...'"
         )),
         _ => None,
@@ -854,7 +1024,7 @@ fn build_stage_io(
                     .map_err(|e| RshError::new(format!("{}: {e}", r.target)))?;
                 io.stdin = Some(f.into());
             }
-            RedirKind::Write => {
+            RedirKind::Write | RedirKind::Clobber => {
                 let f = open_write_redir(&r.target, false)
                     .map_err(|e| RshError::new(format!("{}: {e}", r.target)))?;
                 io.stdout = Some(f.into());
@@ -914,6 +1084,7 @@ fn last_out_redir(redirs: &[PlannedRedir]) -> Option<&PlannedRedir> {
         matches!(
             r.kind,
             RedirKind::Write
+                | RedirKind::Clobber
                 | RedirKind::Append
                 | RedirKind::WriteBoth
                 | RedirKind::AppendBoth
@@ -944,6 +1115,10 @@ fn run_external_pipeline(
             redirs: Vec<PlannedRedir>,
             env: Vec<(String, String)>,
         },
+        Assign {
+            pairs: Vec<(String, String)>,
+            redirs: Vec<PlannedRedir>,
+        },
     }
     let procs: Vec<Proc> = planned
         .into_iter()
@@ -953,7 +1128,10 @@ fn run_external_pipeline(
                 Proc::Sub { body, redirs }
             }
             PlannedStage::Compound(stmt) => Proc::Sub {
-                body: Program { stmts: vec![*stmt] },
+                body: Program {
+                    stmts: vec![*stmt],
+                    lines: Vec::new(),
+                },
                 redirs: Vec::new(),
             },
             PlannedStage::Function {
@@ -967,6 +1145,7 @@ fn run_external_pipeline(
                 redirs,
                 env,
             },
+            PlannedStage::Assign { pairs, redirs } => Proc::Assign { pairs, redirs },
             _ => unreachable!("checked by caller"),
         })
         .collect();
@@ -980,6 +1159,11 @@ fn run_external_pipeline(
                 words.extend(args.iter().cloned());
                 display_argv(&words)
             }
+            Proc::Assign { pairs, .. } => pairs
+                .iter()
+                .map(|(name, raw)| format!("{name}={raw}"))
+                .collect::<Vec<_>>()
+                .join(" "),
         })
         .collect::<Vec<_>>()
         .join(" | ");
@@ -992,6 +1176,7 @@ fn run_external_pipeline(
                 ExecResolution::NotFound => {
                     emit_ext_stderr(ext, &command_not_found_text(&ext.name));
                     shell.last_status = 127;
+                    set_pipestatus(shell, &[127]);
                     return Ok(Value::Nil);
                 }
                 ExecResolution::NotExecutable(path) => {
@@ -1000,6 +1185,7 @@ fn run_external_pipeline(
                         &format!("rsh: permission denied: {}\n", path.display()),
                     );
                     shell.last_status = 126;
+                    set_pipestatus(shell, &[126]);
                     return Ok(Value::Nil);
                 }
                 ExecResolution::Found(_) => {}
@@ -1033,12 +1219,14 @@ fn run_external_pipeline(
             Proc::Ext(ext) => &ext.redirs,
             Proc::Sub { redirs, .. } => redirs,
             Proc::Function { redirs, .. } => redirs,
+            Proc::Assign { redirs, .. } => redirs,
         };
         match build_stage_io(redirs, default_in, default_out) {
             Ok(io) => ios.push(io),
             Err(e) => {
                 report_command_error(e);
                 shell.last_status = 1;
+                set_pipestatus(shell, &[1]);
                 return Ok(Value::Nil);
             }
         }
@@ -1136,6 +1324,20 @@ fn run_external_pipeline(
                     }
                 }
             }
+            Proc::Assign { pairs, .. } => {
+                // `V=1 | cat` / `W=1 &` assign in the forked child only, so the
+                // parent shell is unchanged — matching bash.
+                let io = std::mem::take(&mut ios[i]);
+                let task = crate::exec::subshell::ChildTask::Assign { pairs };
+                match crate::exec::subshell::spawn_task(shell, env, task, io, child_pgid) {
+                    Ok(pid) => pids.push(pid),
+                    Err(e) => {
+                        failed_spawn = Some(e.message);
+                        pid_failure = Some(1);
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -1160,11 +1362,13 @@ fn run_external_pipeline(
             eprintln!("rsh: {msg}");
         }
         shell.last_status = status;
+        set_pipestatus(shell, &[status]);
         return Ok(Value::Nil);
     }
 
     if pids.is_empty() {
         shell.last_status = 0;
+        set_pipestatus(shell, &[0]);
         return Ok(Value::Nil);
     }
 
@@ -1180,6 +1384,7 @@ fn run_external_pipeline(
             shell.emit(&format!("[{id}] {}\n", pids[0]));
         }
         shell.last_status = 0;
+        set_pipestatus(shell, &[0]);
         let _ = last_pid;
         return Ok(Value::Nil);
     }
@@ -1188,6 +1393,7 @@ fn run_external_pipeline(
         let saved_term = save_termios();
         tcset_pgrp(pids[0]);
         let (outcome, statuses) = wait_foreground_detailed(pids[0], &pids, last_pid, true);
+        shell.last_pipestatus = statuses.clone();
         tcset_pgrp(shell.shell_pgid);
         restore_termios(saved_term);
         drop(children);
@@ -1215,6 +1421,7 @@ fn run_external_pipeline(
         }
     } else {
         let (outcome, statuses) = wait_foreground_detailed(0, &pids, last_pid, false);
+        shell.last_pipestatus = statuses.clone();
         drop(children);
         match outcome {
             WaitOutcome::Exited(status) => {
@@ -1256,6 +1463,7 @@ fn run_value_pipeline(
                 let value = shell.eval_expr(&expr, env)?;
                 input = Some(value);
                 last_status = 0;
+                stage_statuses.push(last_status);
             }
             PlannedStage::Builtin {
                 name,
@@ -1462,7 +1670,10 @@ fn run_value_pipeline(
                 }
             }
             PlannedStage::Compound(stmt) => {
-                let body = Program { stmts: vec![*stmt] };
+                let body = Program {
+                    stmts: vec![*stmt],
+                    lines: Vec::new(),
+                };
                 let (status, value) =
                     run_captured_subshell(shell, env, &body, &[], input.as_ref())?;
                 last_status = status;
@@ -1494,6 +1705,21 @@ fn run_value_pipeline(
                     break;
                 }
             }
+            PlannedStage::Assign { pairs, redirs } => {
+                // A bare assignment stage inside a value pipeline still runs
+                // in a forked child (bash: the parent shell is unchanged).
+                let (status, value) =
+                    run_captured_child(shell, env, &redirs, input.as_ref(), |shell, env, io| {
+                        let task = crate::exec::subshell::ChildTask::Assign { pairs: &pairs };
+                        crate::exec::subshell::spawn_task(shell, env, task, io, None)
+                    })?;
+                last_status = status;
+                stage_statuses.push(last_status);
+                input = Some(value);
+                if shell.exit_requested.is_some() {
+                    break;
+                }
+            }
             PlannedStage::External(ext) => {
                 let (status, value) = run_captured_external(shell, &ext, input.as_ref())?;
                 last_status = status;
@@ -1506,6 +1732,7 @@ fn run_value_pipeline(
         }
     }
 
+    shell.last_pipestatus = stage_statuses.clone();
     shell.last_status = if shell.pipefail {
         stage_statuses
             .iter()
@@ -1595,6 +1822,7 @@ where
         matches!(
             r.kind,
             RedirKind::Write
+                | RedirKind::Clobber
                 | RedirKind::Append
                 | RedirKind::WriteBoth
                 | RedirKind::AppendBoth

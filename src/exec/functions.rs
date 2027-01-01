@@ -74,6 +74,14 @@ pub fn call_shell_function(
         )));
     }
     let saved_positional = std::mem::replace(&mut shell.positional, args.to_vec());
+    let saved_line = shell.current_line;
+    let call_line = shell.current_line;
+    shell.frames.push(crate::shell::Frame {
+        name: Some(name.to_string()),
+        line: call_line,
+        source: function.source.clone(),
+    });
+    shell.sync_introspection();
     let frame = Env::function_child(env);
     for (k, v) in env_overrides {
         frame.borrow_mut().define(k.clone(), Value::Str(v.clone()));
@@ -110,6 +118,9 @@ pub fn call_shell_function(
     shell.local_frames.pop();
     shell.positional = saved_positional;
     shell.return_requested = None;
+    shell.frames.pop();
+    shell.sync_introspection();
+    shell.current_line = saved_line;
     result
 }
 

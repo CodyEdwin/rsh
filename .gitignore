@@ -2,3 +2,6 @@
 pkg/
 *.pkg.tar.*
 /release/
+
+# Local ocr agent state (not source)
+.ocr/

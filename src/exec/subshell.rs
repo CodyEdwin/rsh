@@ -20,6 +20,12 @@ pub(crate) enum ChildTask<'a> {
         args: &'a [String],
         env_overrides: &'a [(String, String)],
     },
+    /// A pipeline/background stage that is nothing but `NAME=value` words.
+    /// Bash performs those in the child only, so the parent shell is
+    /// unchanged (`V=1 | cat` leaves `$V` empty afterwards).
+    Assign {
+        pairs: &'a [(String, String)],
+    },
 }
 
 /// Restore default signal dispositions in a forked child.
@@ -119,6 +125,10 @@ fn run_child(
             args,
             env_overrides,
         } => crate::exec::functions::call_shell_function(shell, env, name, args, env_overrides),
+        ChildTask::Assign { pairs } => match crate::exec::run_assign_stage(shell, env, pairs) {
+            Ok(()) => Ok(0),
+            Err(e) => Err(e),
+        },
     }));
     let status = match outcome {
         Ok(Ok(code)) => shell.exit_requested.unwrap_or(code),

@@ -20,6 +20,8 @@ impl Span {
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub stmts: Vec<Stmt>,
+    /// Source line numbers parallel to `stmts` (for `$LINENO`).
+    pub lines: Vec<usize>,
 }
 
 /// A statement in the rsh language.
@@ -52,6 +54,25 @@ pub enum Stmt {
     ShellFn {
         name: String,
         body: Rc<Program>,
+        span: Span,
+    },
+    /// Bash-style array assignment `arr=(...)`, `arr+=(...)` or `arr[i]=...`.
+    ArrayAssign {
+        name: String,
+        index: Option<String>,
+        append: bool,
+        words: Vec<Word>,
+        value: Option<String>,
+        span: Span,
+    },
+    /// `local -a arr=(...)` / `declare -A map=(...)` declaration with literal.
+    ArrayDecl {
+        name: String,
+        assoc: bool,
+        local: bool,
+        global: bool,
+        append: bool,
+        words: Vec<Word>,
         span: Span,
     },
     /// Parenthesized single word `(name)`: runs a shell function in a subshell
@@ -218,6 +239,8 @@ impl Word {
 pub enum RedirKind {
     Read,
     Write,
+    /// `>|`: truncate/overwrite even when noclobber (`set -C`) is active.
+    Clobber,
     Append,
     StderrWrite,
     StderrAppend,

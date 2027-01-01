@@ -618,16 +618,27 @@ enum Mode {
 
 /// Parse a whole source string into a program.
 pub fn parse_program(src: &str) -> Result<Program, ParseError> {
-    parse_program_mode(src, Mode::CommandFirst)
+    parse_program_mode_at(src, Mode::CommandFirst, 1)
+}
+
+/// Like `parse_program`, but the first line of `src` is `base_line` (used by
+/// `eval` and command substitution so `$LINENO` matches the caller's file).
+pub(crate) fn parse_program_at(src: &str, base_line: usize) -> Result<Program, ParseError> {
+    parse_program_mode_at(src, Mode::CommandFirst, base_line)
 }
 
 /// Parse a whole source string into a program, classifying statements in
 /// command-first mode (used for condition/body text of bash compound forms).
-pub(crate) fn parse_program_commands(src: &str) -> Result<Program, ParseError> {
-    parse_program_mode(src, Mode::CommandFirst)
+/// The first line of `src` is reported as `base_line` (for `$LINENO` inside
+/// nested bodies).
+pub(crate) fn parse_program_commands_at(
+    src: &str,
+    base_line: usize,
+) -> Result<Program, ParseError> {
+    parse_program_mode_at(src, Mode::CommandFirst, base_line)
 }
 
-fn parse_program_mode(src: &str, mode: Mode) -> Result<Program, ParseError> {
+fn parse_program_mode_at(src: &str, mode: Mode, base_line: usize) -> Result<Program, ParseError> {
     let st = scan(src);
     if st.quote.is_some() || st.trailing_backslash {
         return Err(ParseError {
@@ -645,13 +656,43 @@ fn parse_program_mode(src: &str, mode: Mode) -> Result<Program, ParseError> {
     }
     let statements: Vec<&str> = crate::lang::posix::split_statements(src)?;
     let mut stmts = Vec::new();
+    let mut lines = Vec::new();
+    let mut search_from = 0usize;
     for statement in statements {
         if statement.is_empty() {
             continue;
         }
-        stmts.push(parse_statement_mode(statement, mode)?);
+        let line = match src[search_from..].find(statement) {
+            Some(pos) => {
+                let abs = search_from + pos;
+                search_from = abs + statement.len();
+                base_line + src[..abs].bytes().filter(|b| *b == b'\n').count()
+            }
+            None => base_line + src.bytes().filter(|b| *b == b'\n').count(),
+        };
+        let stmt = parse_statement_at(statement, mode, line)?;
+        // bash anchors `$LINENO` for assignment values at the line where the
+        // assignment statement ends (the value is expanded after the whole
+        // statement was read), while commands use their start line.
+        let recorded = if is_assignment_stmt(&stmt) {
+            line + statement.bytes().filter(|b| *b == b'\n').count()
+        } else {
+            line
+        };
+        stmts.push(stmt);
+        lines.push(recorded);
     }
-    Ok(Program { stmts })
+    Ok(Program { stmts, lines })
+}
+
+/// True for statements that assign shell variable(s): `NAME=value` and array
+/// assignments/declarations with literal values. Their `$LINENO` anchor is the
+/// end line of the statement (see `parse_program_mode_at`).
+fn is_assignment_stmt(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::ShellAssign { .. } | Stmt::ArrayAssign { .. } | Stmt::ArrayDecl { .. }
+    )
 }
 
 /// Keywords that introduce statements of their own. Value literals such as
@@ -695,7 +736,7 @@ fn looks_like_bash_function(s: &str) -> bool {
 
 /// Parse a bash-style function definition: `name() { list; }`,
 /// `function name { list; }` or `function name() { list; }`.
-fn parse_shell_function(source: &str) -> Result<Stmt, ParseError> {
+fn parse_shell_function(source: &str, base_line: usize) -> Result<Stmt, ParseError> {
     let span = Span::new(0, source.len());
     let bytes = source.as_bytes();
     let mut i = 0usize;
@@ -777,7 +818,8 @@ fn parse_shell_function(source: &str) -> Result<Stmt, ParseError> {
             incomplete: false,
         });
     }
-    let body = parse_program_commands(inner)?;
+    let body_line = base_line + source[..brace].bytes().filter(|b| *b == b'\n').count();
+    let body = parse_program_commands_at(inner, body_line)?;
     if body.stmts.is_empty() {
         return Err(ParseError {
             message: format!("function '{name}' has an empty body"),
@@ -798,6 +840,240 @@ fn parse_shell_function(source: &str) -> Result<Stmt, ParseError> {
         body: Rc::new(body),
         span,
     })
+}
+
+/// Parse an array assignment statement: `arr=(...)`, `arr+=(...)`,
+/// `arr[i]=value`, `arr[i]+=value`, or `local/declare [-a|-A|-g] arr=(...)`.
+/// Returns `None` when the statement is not an array form (so normal command
+/// parsing or builtin `local`/`declare` handles it).
+fn parse_array_statement(source: &str) -> Result<Option<Stmt>, ParseError> {
+    let source = source.trim();
+    let span = Span::new(0, source.len());
+    let (decl_keyword, local) = if source.starts_with("local")
+        && source
+            .as_bytes()
+            .get(5)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        (Some("local"), true)
+    } else if source.starts_with("declare")
+        && source
+            .as_bytes()
+            .get(7)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        (Some("declare"), false)
+    } else if source.starts_with("typeset")
+        && source
+            .as_bytes()
+            .get(7)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        (Some("typeset"), false)
+    } else {
+        (None, false)
+    };
+    if let Some(keyword) = decl_keyword {
+        let mut rest = source[keyword.len()..].trim_start();
+        let mut assoc = false;
+        let mut global = false;
+        let mut saw_array_flag = false;
+        loop {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let tok = &rest[..end];
+            if tok == "--" {
+                rest = rest[end..].trim_start();
+                break;
+            }
+            if tok.starts_with('-') && tok.len() > 1 && !tok.starts_with("--") {
+                let mut valid = true;
+                for ch in tok[1..].chars() {
+                    match ch {
+                        'a' => {
+                            assoc = false;
+                            saw_array_flag = true;
+                        }
+                        'A' => {
+                            assoc = true;
+                            saw_array_flag = true;
+                        }
+                        'g' => global = true,
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid {
+                    return Ok(None);
+                }
+                rest = rest[end..].trim_start();
+                continue;
+            }
+            break;
+        }
+        let _ = saw_array_flag;
+        let Some((name, append, open, close)) = parse_array_literal_at(rest) else {
+            return Ok(None);
+        };
+        let tail = rest[close + 1..].trim();
+        if !tail.is_empty() {
+            return Err(ParseError {
+                message: "unexpected text after array declaration".into(),
+                span: Span::new(keyword.len(), source.len()),
+                incomplete: false,
+            });
+        }
+        let inner = &rest[open + 1..close];
+        let words = if inner.trim().is_empty() {
+            Vec::new()
+        } else {
+            cmdline::parse_words(inner)?
+        };
+        return Ok(Some(Stmt::ArrayDecl {
+            name,
+            assoc,
+            local,
+            global,
+            append,
+            words,
+            span,
+        }));
+    }
+
+    let bytes = source.as_bytes();
+    if bytes
+        .first()
+        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_'))
+    {
+        return Ok(None);
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    let name = source[..i].to_string();
+    let mut index: Option<String> = None;
+    if bytes.get(i) == Some(&b'[') {
+        let open = i;
+        let mut j = i + 1;
+        let mut depth = 1i32;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() && depth > 0 {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == b'\\' && q != b'\'' {
+                    j += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'\'' | b'"' => quote = Some(b),
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            return Err(ParseError {
+                message: "unclosed '[' in array subscript".into(),
+                span: Span::new(open, source.len()),
+                incomplete: true,
+            });
+        }
+        index = Some(source[open + 1..j - 1].to_string());
+        i = j;
+    }
+    let append = if source[i..].starts_with("+=") {
+        i += 2;
+        true
+    } else if bytes.get(i) == Some(&b'=') {
+        i += 1;
+        false
+    } else {
+        return Ok(None);
+    };
+    let rhs_start = i;
+    if index.is_none() {
+        if bytes.get(i) != Some(&b'(') {
+            return Ok(None);
+        }
+        let Some(close) = cmdline::find_matching_paren(source, i) else {
+            return Err(ParseError {
+                message: "unclosed '(' in array assignment".into(),
+                span: Span::new(i, source.len()),
+                incomplete: true,
+            });
+        };
+        let tail = source[close + 1..].trim();
+        if !tail.is_empty() {
+            return Err(ParseError {
+                message: "unexpected text after array assignment".into(),
+                span: Span::new(close + 1, source.len()),
+                incomplete: false,
+            });
+        }
+        let inner = &source[i + 1..close];
+        let words = if inner.trim().is_empty() {
+            Vec::new()
+        } else {
+            cmdline::parse_words(inner)?
+        };
+        return Ok(Some(Stmt::ArrayAssign {
+            name,
+            index: None,
+            append,
+            words,
+            value: None,
+            span,
+        }));
+    }
+    // `m[k]=` / `a[0]=` assigns the empty string (bash allows it).
+    let value = source[rhs_start..].trim();
+    Ok(Some(Stmt::ArrayAssign {
+        name,
+        index,
+        append,
+        words: Vec::new(),
+        value: Some(value.to_string()),
+        span,
+    }))
+}
+
+/// Parse `name=(...)` / `name+=(...)` starting at `s`; returns
+/// `(name, append, open_paren_index, close_paren_index)`.
+fn parse_array_literal_at(s: &str) -> Option<(String, bool, usize, usize)> {
+    let bytes = s.as_bytes();
+    if bytes
+        .first()
+        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_'))
+    {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    let name = s[..i].to_string();
+    let append = if s[i..].starts_with("+=") {
+        i += 2;
+        true
+    } else if bytes.get(i) == Some(&b'=') {
+        i += 1;
+        false
+    } else {
+        return None;
+    };
+    if bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    let close = cmdline::find_matching_paren(s, i)?;
+    Some((name, append, i, close))
 }
 
 /// True when `inner` names an executable found on PATH.
@@ -1102,16 +1378,32 @@ struct Parser<'a> {
     src: &'a str,
     toks: Vec<Token>,
     i: usize,
+    /// Line number of the first line of `src` (for `$LINENO` in blocks).
+    base_line: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Result<Self, ParseError> {
+        Parser::with_base(src, 1)
+    }
+
+    fn with_base(src: &'a str, base_line: usize) -> Result<Self, ParseError> {
         let src = src.trim();
         Ok(Self {
             src,
             toks: tokenize(src)?,
             i: 0,
+            base_line,
         })
+    }
+
+    /// Line number of `offset` inside `self.src` (1-based).
+    fn line_at(&self, offset: usize) -> usize {
+        self.base_line
+            + self.src[..offset.min(self.src.len())]
+                .bytes()
+                .filter(|b| *b == b'\n')
+                .count()
     }
 
     fn peek(&self) -> &Token {
@@ -1337,7 +1629,7 @@ impl<'a> Parser<'a> {
             });
         };
         let inner = &self.src[open + 1..close];
-        let program = parse_program_mode(inner, Mode::ExprFirst)?;
+        let program = parse_program_mode_at(inner, Mode::ExprFirst, self.line_at(open + 1))?;
         while !self.at_end() && self.peek().span.start <= close {
             self.i += 1;
         }
@@ -1565,7 +1857,11 @@ impl<'a> Parser<'a> {
             });
         }
         let body_src = &self.src[header_close.span.end..close];
-        let body = parse_program_mode(body_src, Mode::ExprFirst)?;
+        let body = parse_program_mode_at(
+            body_src,
+            Mode::ExprFirst,
+            self.line_at(header_close.span.end),
+        )?;
         while !self.at_end() && self.peek().span.start <= close {
             self.i += 1;
         }
@@ -1644,10 +1940,10 @@ fn decode_plain_string(raw: &str) -> String {
 
 /// Parse one statement string at top level.
 pub fn parse_statement(src: &str) -> Result<Stmt, ParseError> {
-    parse_statement_mode(src, Mode::CommandFirst)
+    parse_statement_at(src, Mode::CommandFirst, 1)
 }
 
-fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
+fn parse_statement_at(src: &str, mode: Mode, base_line: usize) -> Result<Stmt, ParseError> {
     let source = src.trim();
     if source.is_empty() {
         return Ok(Stmt::Expr(Expr::new(ExprKind::Nil, Span::default())));
@@ -1675,29 +1971,32 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
         });
     }
     if crate::lang::posix::is_brace_group_statement(source) {
-        return cmdline::parse_command_line(source).map(Stmt::Command);
+        return cmdline::parse_command_line_at(source, base_line).map(Stmt::Command);
     }
     if crate::lang::posix::is_compound_statement(source) {
         let end = crate::lang::posix::find_compound_end(source, 0)?;
-        match crate::lang::posix::parse_compound(source) {
+        match crate::lang::posix::parse_compound_at(source, base_line) {
             Ok(stmt) => return Ok(stmt),
             Err(e) => {
                 let tail = end.map(|e| &source[e..]).unwrap_or("");
                 if tail.contains(['|', '&']) {
-                    return cmdline::parse_command_line(source).map(Stmt::Command);
+                    return cmdline::parse_command_line_at(source, base_line).map(Stmt::Command);
                 }
                 return Err(e);
             }
         }
     }
     if word == "function" || looks_like_bash_function(source) {
-        return parse_shell_function(source);
+        return parse_shell_function(source, base_line);
+    }
+    if let Some(stmt) = parse_array_statement(source)? {
+        return Ok(stmt);
     }
     if STATEMENT_KEYWORDS.contains(&word) && !looks_like_assignment(source) {
         if word == "return" {
             // Keep rsh `return expr` working, but fall back to the shell
             // command form for `return $?`, `return "$x"`, etc.
-            let parsed = Parser::new(source).and_then(|mut parser| {
+            let parsed = Parser::with_base(source, base_line).and_then(|mut parser| {
                 let stmt = parser.parse_statement()?;
                 parser.expect_end()?;
                 Ok(stmt)
@@ -1705,12 +2004,12 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
             match parsed {
                 Ok(stmt) => return Ok(stmt),
                 Err(e) if !e.incomplete => {
-                    return cmdline::parse_command_line(source).map(Stmt::Command);
+                    return cmdline::parse_command_line_at(source, base_line).map(Stmt::Command);
                 }
                 Err(e) => return Err(e),
             }
         }
-        let mut parser = Parser::new(source)?;
+        let mut parser = Parser::with_base(source, base_line)?;
         let stmt = parser.parse_statement()?;
         parser.expect_end()?;
         return Ok(stmt);
@@ -1743,7 +2042,7 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
         }
     }
     if looks_like_assignment(source) && !is_env_prefix_command(source) {
-        let mut parser = Parser::new(source)?;
+        let mut parser = Parser::with_base(source, base_line)?;
         let stmt = parser.parse_statement()?;
         parser.expect_end()?;
         return Ok(stmt);
@@ -1753,7 +2052,7 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
         let bare_builtin =
             first_word(source) == source && crate::lang::builtins::is_command_builtin(source);
         if !bare_builtin {
-            if let Ok(mut parser) = Parser::new(source) {
+            if let Ok(mut parser) = Parser::with_base(source, base_line) {
                 match parser.parse_expr(0).and_then(|e| {
                     parser.expect_end()?;
                     Ok(e)
@@ -1787,15 +2086,19 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
                     span: Span::new(0, source.len()),
                 });
             }
-            let parsed = Parser::new(source).and_then(|mut parser| {
+            let parsed = Parser::with_base(source, base_line).and_then(|mut parser| {
                 let expr = parser.parse_expr(0)?;
                 parser.expect_end()?;
                 Ok(Stmt::Expr(expr))
             });
             match parsed {
                 Ok(stmt) => return Ok(stmt),
-                // `( ... )` is a subshell when the contents are not a pure
-                // rsh expression; let the command-line parser handle it.
+                // A statement that merely *starts* like an expression can be a
+                // plain command: `'/bin/echo' run hello`, `"cmd" arg`,
+                // `-x`-prefixed words. The expression parse above is only
+                // authoritative when it succeeds; otherwise fall through to the
+                // command-line parser (same fallback `parse_stage` already does
+                // via `stage_is_expression`).
                 Err(e) if source.starts_with('(') && !e.incomplete => {}
                 Err(e) if source.starts_with('{') && !e.incomplete => {
                     if crate::lang::parser::find_matching_brace(source, 0).is_some() {
@@ -1808,12 +2111,22 @@ fn parse_statement_mode(src: &str, mode: Mode) -> Result<Stmt, ParseError> {
                     // Not a map/closure or brace group: let the command parser
                     // report the syntax problem.
                 }
-                Err(e) => return Err(e),
+                // Quoted command word, `-`-prefixed word, or any other
+                // expression-shaped statement that is not a valid expression:
+                // let the command-line parser decide, and only surface the
+                // expression error if that also fails (so both parse
+                // failures report as before).
+                Err(expr_err) => {
+                    if let Ok(line) = cmdline::parse_command_line_at(source, base_line) {
+                        return Ok(Stmt::Command(line));
+                    }
+                    return Err(expr_err);
+                }
             }
         }
     }
     // Command line: let the command parser decide.
-    match cmdline::parse_command_line(source) {
+    match cmdline::parse_command_line_at(source, base_line) {
         Ok(line) => Ok(Stmt::Command(line)),
         Err(e) => Err(e),
     }

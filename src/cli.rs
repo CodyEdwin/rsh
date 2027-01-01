@@ -15,8 +15,12 @@ USAGE:
 OPTIONS:
     -c, --command <CODE>   Evaluate CODE and exit
     -n, --noexec           Parse and check syntax only; do not execute
+    -x, --xtrace           Trace commands to stderr (like set -x)
     -i, --interactive      Force interactive mode
     -l, --login            Login shell (loads ~/.rsh_profile / ~/.rsh_logout)
+        --init-config      Create missing ~/.rsh* startup files and exit
+        --force            With --init-config: overwrite existing files
+        --print-paths      With --init-config: print managed paths, write nothing
         --version          Print version and exit
     -h, --help             Print this help and exit
 
@@ -30,10 +34,11 @@ EXAMPLES:
     rsh script.rsh
     rsh                          # interactive
 
-New in 1.5: fork-isolated subshells ( ... ), brace groups { ...; }, compound
-pipelines, bash-style functions with local/return, process substitution
-<(...)/>(...), [[ str =~ regex ]] with BASH_REMATCH, and rsh-native startup
-files (~/.rshrc, ~/.rsh_env, ~/.rsh_aliases, ~/.rsh_functions, ~/.rsh_profile).
+New in 1.6: bash-compatible indexed and associative arrays, PIPESTATUS and
+introspection variables (LINENO, FUNCNAME, BASH_SOURCE, BASH_LINENO, $-),
+shell options (set -x/PS4, set -f, set -C with >|), and `rsh --init-config`
+to scaffold the rsh-native startup files (~/.rshrc, ~/.rsh_env,
+~/.rsh_aliases, ~/.rsh_functions, ~/.rsh_profile, ~/.rsh_logout).
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -44,6 +49,7 @@ pub enum Mode {
     Interactive,
     Version,
     Help,
+    InitConfig { force: bool, print_paths: bool },
     Error(String),
 }
 
@@ -55,19 +61,24 @@ pub fn parse_args(args: &[String]) -> Mode {
 /// Parse arguments and report whether login-shell startup was requested with
 /// `-l`/`--login` or a combined flag such as `-lc`.
 fn parse_args_with_login(args: &[String]) -> (Mode, bool) {
-    let (mode, login, _) = parse_args_with_flags(args);
+    let (mode, login, _, _) = parse_args_with_flags(args);
     (mode, login)
 }
 
-/// Parse arguments into `(mode, login, noexec)`. `-n`/`--noexec` validates
-/// syntax without executing; combined forms like `-nc` are accepted.
-fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
+/// Parse arguments into `(mode, login, noexec, xtrace)`. `-n`/`--noexec`
+/// validates syntax without executing; `-x`/`--xtrace` traces commands.
+/// Combined short forms like `-nc` or `-xc` are accepted.
+fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool, bool) {
     let mut command: Option<String> = None;
     let mut script: Option<PathBuf> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut force_interactive = false;
     let mut login = false;
     let mut noexec = false;
+    let mut xtrace = false;
+    let mut init_config = false;
+    let mut force = false;
+    let mut print_paths = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
@@ -83,13 +94,14 @@ fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
                         Mode::Error(format!("{arg} needs a command string")),
                         login,
                         noexec,
+                        xtrace,
                     );
                 };
                 command = Some(code.clone());
                 i += 2;
             }
-            "--version" | "-V" => return (Mode::Version, login, noexec),
-            "--help" | "-h" => return (Mode::Help, login, noexec),
+            "--version" | "-V" => return (Mode::Version, login, noexec, xtrace),
+            "--help" | "-h" => return (Mode::Help, login, noexec, xtrace),
             "-i" | "--interactive" => {
                 force_interactive = true;
                 i += 1;
@@ -102,6 +114,22 @@ fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
                 noexec = true;
                 i += 1;
             }
+            "-x" | "--xtrace" => {
+                xtrace = true;
+                i += 1;
+            }
+            "--init-config" => {
+                init_config = true;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--print-paths" => {
+                print_paths = true;
+                i += 1;
+            }
             other if other.starts_with('-') && other.len() > 2 && !other.starts_with("--") => {
                 // Combined short flags such as `-lc 'cmd'` or `-il`.
                 let bytes = other.as_bytes();
@@ -112,12 +140,14 @@ fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
                         b'l' => login = true,
                         b'i' => force_interactive = true,
                         b'n' => noexec = true,
+                        b'x' => xtrace = true,
                         b'c' => {
                             if j + 1 != bytes.len() {
                                 return (
                                     Mode::Error(format!("unknown option: {other}")),
                                     login,
                                     noexec,
+                                    xtrace,
                                 );
                             }
                             let Some(code) = args.get(i + 1) else {
@@ -125,6 +155,7 @@ fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
                                     Mode::Error("-c needs a command string".into()),
                                     login,
                                     noexec,
+                                    xtrace,
                                 );
                             };
                             command = Some(code.clone());
@@ -136,6 +167,7 @@ fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
                                 Mode::Error(format!("unknown option: -{}", ch as char)),
                                 login,
                                 noexec,
+                                xtrace,
                             );
                         }
                     }
@@ -159,6 +191,7 @@ fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
                     Mode::Error(format!("unknown option: {other}")),
                     login,
                     noexec,
+                    xtrace,
                 );
             }
             other => {
@@ -169,11 +202,36 @@ fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
                         Mode::Error(format!("unexpected argument: {other}")),
                         login,
                         noexec,
+                        xtrace,
                     );
                 }
                 i += 1;
             }
         }
+    }
+    if init_config {
+        if command.is_some() || script.is_some() {
+            return (
+                Mode::Error("--init-config cannot be combined with -c or a script".into()),
+                login,
+                noexec,
+                xtrace,
+            );
+        }
+        return (
+            Mode::InitConfig { force, print_paths },
+            login,
+            noexec,
+            xtrace,
+        );
+    }
+    if force || print_paths {
+        return (
+            Mode::Error("--force/--print-paths require --init-config".into()),
+            login,
+            noexec,
+            xtrace,
+        );
     }
     let mode = if let Some(code) = command {
         Mode::Command(code)
@@ -189,7 +247,7 @@ fn parse_args_with_flags(args: &[String]) -> (Mode, bool, bool) {
     } else {
         Mode::Stdin
     };
-    (mode, login, noexec)
+    (mode, login, noexec, xtrace)
 }
 
 /// Entry point used by `main` when argv[0] is not needed.
@@ -200,7 +258,7 @@ pub fn run(args: &[String]) -> i32 {
 /// Entry point used by `main`. `argv[0]` is inspected for the leading `-` that
 /// login(1)/sshd/su use to mark a login shell, in addition to `-l`/`--login`.
 pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
-    let (mode, flag_login, noexec) = parse_args_with_flags(args);
+    let (mode, flag_login, noexec, xtrace) = parse_args_with_flags(args);
     let argv0_login = argv0
         .rsplit('/')
         .next()
@@ -214,7 +272,10 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
     let interactive = matches!(&mode, Mode::Interactive);
     if (login || interactive)
         && !noexec
-        && !matches!(&mode, Mode::Version | Mode::Help | Mode::Error(_))
+        && !matches!(
+            &mode,
+            Mode::Version | Mode::Help | Mode::InitConfig { .. } | Mode::Error(_)
+        )
     {
         crate::login::import_profile_environment();
     }
@@ -227,6 +288,10 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
             Mode::Help => {
                 print!("{HELP}");
                 0
+            }
+            Mode::InitConfig { .. } => {
+                eprintln!("rsh: --init-config cannot be combined with -n");
+                2
             }
             Mode::Error(msg) => {
                 eprintln!("rsh: {msg}");
@@ -262,16 +327,23 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
             print!("{HELP}");
             0
         }
+        Mode::InitConfig { force, print_paths } => {
+            let Some(home) = std::env::var_os("HOME") else {
+                eprintln!("rsh: --init-config: HOME is not set");
+                return 1;
+            };
+            crate::rc::init_config(std::path::Path::new(&home), force, print_paths)
+        }
         Mode::Error(msg) => {
             eprintln!("rsh: {msg}");
             eprintln!("Try 'rsh --help' for more information.");
             2
         }
-        Mode::Command(code) => run_noninteractive_args(&code, true, &[], "rsh"),
+        Mode::Command(code) => run_noninteractive_args_with(&code, true, &[], "rsh", xtrace),
         Mode::Script { path, args } => match std::fs::read_to_string(&path) {
             Ok(code) => {
                 let arg0 = path.to_string_lossy().into_owned();
-                run_noninteractive_args(&code, false, &args, &arg0)
+                run_noninteractive_args_with(&code, false, &args, &arg0, xtrace)
             }
             Err(e) => {
                 eprintln!("rsh: {}: {e}", path.display());
@@ -281,14 +353,14 @@ pub fn run_with_argv0(argv0: &str, args: &[String]) -> i32 {
         Mode::Stdin => {
             let mut input = String::new();
             match std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
-                Ok(_) => run_noninteractive_args(&input, false, &[], "rsh"),
+                Ok(_) => run_noninteractive_args_with(&input, false, &[], "rsh", xtrace),
                 Err(e) => {
                     eprintln!("rsh: stdin: {e}");
                     1
                 }
             }
         }
-        Mode::Interactive => match crate::ui::run_interactive(login) {
+        Mode::Interactive => match crate::ui::run_interactive(login, xtrace) {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("rsh: {e}");
@@ -423,9 +495,25 @@ pub fn run_noninteractive(code: &str, echo_result: bool) -> i32 {
 
 /// Run source with positional arguments (`$1`, `$#`, `$@`) and `$0`.
 pub fn run_noninteractive_args(code: &str, echo_result: bool, args: &[String], arg0: &str) -> i32 {
+    run_noninteractive_args_with(code, echo_result, args, arg0, false)
+}
+
+fn run_noninteractive_args_with(
+    code: &str,
+    echo_result: bool,
+    args: &[String],
+    arg0: &str,
+    xtrace: bool,
+) -> i32 {
     let mut shell = Shell::new(false);
+    shell.xtrace = xtrace;
     shell.positional = args.to_vec();
     shell.arg0 = arg0.to_string();
+    if arg0 != "rsh" {
+        // Script mode: record the `main` frame so FUNCNAME/BASH_SOURCE report
+        // the script the way bash does.
+        shell.enter_script_frame(arg0);
+    }
     let status = match shell.run_source(code) {
         Ok(value) => {
             if echo_result && !value.is_nil() {

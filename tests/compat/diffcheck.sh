@@ -70,6 +70,67 @@ diff_case 'eval "x=3; echo \$x"'
 diff_case 'set -- a b c; shift; echo "$# $@"'
 diff_case 'true && echo y || echo n'
 
+# --- 1.6: arrays, introspection, options ---
+diff_case 'a=(1 2 3); echo "${#a[@]} ${a[1]} ${a[@]} ${a[*]}"'
+diff_case 'a=(x y); a+=(z); a[1]=Q; echo "${a[@]}"'
+diff_case 'a=(x y z); unset "a[1]"; echo "${a[@]}|${!a[@]}|${#a[@]}"'
+diff_case 'a=("p q" r); for e in "${a[@]}"; do echo "[$e]"; done'
+diff_case 'a=(a b c d); echo "${a[@]:1:2}"'
+diff_case 'a=(one two); echo "${a[@]/o/O}"'
+diff_case 'a=(aa ab); echo "${a[@]#a} ${a[@]%b}"'
+diff_case 'a=(); echo "[${a[@]}][${#a[@]}]"'
+diff_case 'a=(1 2 3); echo "${a[-1]}"'
+diff_case 'a=(x y); a[4]=z; echo "${!a[@]}|${#a[@]}"'
+diff_case 'declare -A m; m[k]=v; m["a b"]=w; echo "${#m[@]} ${m[k]} ${m[a b]}"'
+diff_case 'declare -A m; m[k]=v; unset "m[k]"; echo "[${m[k]}][${#m[@]}]"'
+diff_case 'declare -A m; m[a]=1; m[b]=2; for k in "${!m[@]}"; do echo "$k=${m[$k]}"; done | sort'
+diff_case 'printf "p q r\n" | { read -a xs; echo "${#xs[@]} ${xs[2]}"; }'
+diff_case 'f() { local -a l=(m n); echo "${l[@]}"; }; f'
+diff_case 'a=([1]=x [3]=y); echo "${!a[@]}|${a[@]}"'
+diff_case 'b=(p [2]=q r); echo "${!b[@]}|${b[@]}"'
+diff_case 'a=([5]=x p q); echo "${!a[@]}|${a[@]}"'
+diff_case 'a=(p [0]=q r); echo "${!a[@]}|${a[@]}"'
+diff_case 'a=([1]=x); a+=([3]=z); echo "${!a[@]}|${a[@]}"'
+diff_case 'a=([1]=x); a+=(p q); echo "${!a[@]}|${a[@]}"'
+diff_case 'a=("[1]=x"); echo "${!a[@]}|${a[0]}"'
+diff_case 'n=2; a=([n]=x); echo "${!a[@]}|${a[2]}"'
+diff_case 'a=([1]=x [1]+=y); echo "${!a[@]}|${a[1]}"'
+diff_case 'a=([1]=x [3]=y); echo "${a[*]:1}|${a[*]:2}|${a[*]:3}|${a[*]:4}"'
+diff_case 'a=([1]=x [3]=y); echo "${a[*]:1:1}|${a[*]:2:1}"'
+diff_case 'a=([1]=x [3]=y); echo "${a[*]: -1}"'
+diff_case 'a=(p q r); unset "a[1]"; echo "${a[*]:0}|${a[*]:1}|${a[*]:2}"'
+diff_case 'declare -A m; m=([k]=v [j]=w); echo "${#m[@]} ${m[k]} ${m[j]}"'
+diff_case 'declare -A m; m=([k]=v); m+=([z]=q); echo "${#m[@]} ${m[k]} ${m[z]}"'
+diff_case 'declare -A m; m=([k]=v); m=([k]=q); echo "${#m[@]} ${m[k]}"'
+diff_case 'declare -A m; m=([k]=v); m=([k]+=q); echo "${m[k]}"'
+diff_case 'declare -A m; m=([k]=v); m+=([k]+=q); echo "${m[k]}"'
+diff_case 'declare -A m; m=(["a b"]=x); echo "${#m[@]} ${m[a b]}"'
+diff_case 'declare -A m; m=([k]=); echo "${#m[@]} [${m[k]}]"'
+diff_case 'declare -A m; m=(k v); echo "${#m[@]} ${m[k]}"'
+diff_case 'declare -a d=([2]=v); echo "${!d[@]}|${d[2]}"'
+diff_case 'false | true; echo "${PIPESTATUS[@]} $?"'
+diff_case 'echo hi | grep -q nope; echo "${PIPESTATUS[@]}"'
+diff_case 'set -o pipefail; false | true; echo "${PIPESTATUS[@]} $?"'
+diff_case '! false; echo "${PIPESTATUS[@]} $?"'
+diff_case 'echo 1
+echo $LINENO'
+diff_case 'echo top $LINENO
+if true; then
+  echo body $LINENO
+fi'
+diff_case 'for i in 1; do
+  echo $LINENO
+done'
+diff_case 'f() {
+  echo $LINENO
+}
+f'
+diff_case 'f() { echo "${FUNCNAME[0]}"; }; f'
+diff_case 'set -f; case $- in *f*) echo has-f;; *) echo no-f;; esac; set +f; case $- in *f*) echo still;; *) echo cleared;; esac'
+diff_case 'set -C; case $- in *C*) echo has-C;; *) echo no-C;; esac; set +C; case $- in *C*) echo still;; *) echo cleared;; esac'
+diff_case 'echo a; echo b > /dev/null'
+diff_case 'set -f; case a* in "a*") echo literal;; esac'
+
 # --- Malformed inputs: must fail quickly, never panic/hang ---
 bad=(
     'echo "unterminated'

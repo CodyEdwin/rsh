@@ -11,11 +11,11 @@ use crate::shell::Shell;
 
 /// Command names dispatched as builtins when they appear in command position.
 pub const COMMAND_BUILTINS: &[&str] = &[
-    ".", ":", "[", "[[", "alias", "bg", "break", "cd", "command", "continue", "disown", "each",
-    "echo", "env", "eval", "exit", "export", "fg", "first", "help", "jobs", "json", "last", "len",
-    "local", "map", "open", "print", "prompt", "pwd", "quit", "read", "return", "save", "set",
-    "shift", "skip", "sort", "source", "take", "test", "trap", "type", "unalias", "unset", "wait",
-    "where",
+    ".", ":", "[", "[[", "alias", "bg", "break", "cd", "command", "continue", "declare", "disown",
+    "each", "echo", "env", "eval", "exit", "export", "fg", "first", "help", "jobs", "json", "last",
+    "len", "local", "map", "open", "print", "prompt", "pwd", "quit", "read", "return", "save",
+    "set", "shift", "skip", "sort", "source", "take", "test", "trap", "type", "typeset", "unalias",
+    "unset", "wait", "where",
 ];
 
 /// Expression builtins installed as native functions in the global scope.
@@ -711,6 +711,7 @@ pub fn run_builtin(
         "export" => bi_export(shell, env, args),
         "unset" => bi_unset(shell, env, args),
         "local" => bi_local(shell, env, args),
+        "declare" | "typeset" => bi_declare(shell, env, args),
         "return" => bi_return(shell, args),
         "source" | "." => bi_source(shell, env, args),
         ":" => Ok(Value::Nil),
@@ -1034,6 +1035,17 @@ fn bi_unset(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, R
             shell.functions.remove(name);
             continue;
         }
+        if let Some((base, subscript)) = crate::lang::arrays::parse_subscripted(name) {
+            if crate::lang::arrays::unset_element(
+                shell,
+                env,
+                base,
+                subscript,
+                crate::lang::ast::Span::default(),
+            )? {
+                continue;
+            }
+        }
         if mode_variable {
             unset_variable(env, name);
             continue;
@@ -1060,37 +1072,205 @@ fn bi_local(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, R
         Some(frame) => frame.clone(),
         None => env.clone(),
     };
-    for arg in args {
+    let mut assoc = false;
+    let mut array_flag = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let mut valid = true;
+            for ch in arg[1..].chars() {
+                match ch {
+                    'a' => {
+                        array_flag = true;
+                        assoc = false;
+                    }
+                    'A' => {
+                        array_flag = true;
+                        assoc = true;
+                    }
+                    'g' => {}
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                eprintln!("rsh: local: unsupported option '{arg}'");
+                shell.last_status = 2;
+                return Ok(Value::Nil);
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    for arg in &args[i..] {
         if arg == "--" {
             continue;
         }
-        if arg.starts_with('-') && arg.len() > 1 {
+        if arg.starts_with('-') && arg.len() > 1 && !arg.contains('=') {
             eprintln!("rsh: local: unsupported option '{arg}'");
             shell.last_status = 2;
             return Ok(Value::Nil);
         }
-        let (name, value, has_value) = match arg.split_once('=') {
-            Some((name, value)) => (name, value, true),
-            None => (arg.as_str(), "", false),
-        };
+        if let Some((name, value)) = arg.split_once('=') {
+            if !is_valid_shell_name(name) {
+                eprintln!("rsh: local: `{arg}`: not a valid identifier");
+                shell.last_status = 1;
+                return Ok(Value::Nil);
+            }
+            if array_flag {
+                crate::lang::arrays::declare_in(&frame, name, assoc, false);
+                continue;
+            }
+            if std::env::var_os(name).is_some() {
+                crate::exec::functions::backup_process_env(shell, name);
+                // SAFETY: environment mutation happens on the shell thread.
+                unsafe {
+                    std::env::set_var(name, value);
+                }
+            }
+            frame
+                .borrow_mut()
+                .define(name.to_string(), Value::Str(value.to_string()));
+        } else {
+            let name = arg.as_str();
+            if !is_valid_shell_name(name) {
+                eprintln!("rsh: local: `{arg}`: not a valid identifier");
+                shell.last_status = 1;
+                return Ok(Value::Nil);
+            }
+            if array_flag {
+                crate::lang::arrays::declare_in(&frame, name, assoc, false);
+            } else {
+                frame
+                    .borrow_mut()
+                    .define(name.to_string(), Value::Str(String::new()));
+            }
+        }
+    }
+    Ok(Value::Nil)
+}
+
+fn bi_declare(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, RshError> {
+    let mut assoc = false;
+    let mut indexed = false;
+    let mut global = false;
+    let mut print_mode = false;
+    let mut names: Vec<&String> = Vec::new();
+    for arg in args {
+        if arg == "--" {
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("--") {
+            let mut valid = true;
+            for ch in arg[1..].chars() {
+                match ch {
+                    'a' => indexed = true,
+                    'A' => assoc = true,
+                    'g' => global = true,
+                    'p' => print_mode = true,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                eprintln!("rsh: declare: unsupported option '{arg}'");
+                shell.last_status = 2;
+                return Ok(Value::Nil);
+            }
+            continue;
+        }
+        names.push(arg);
+    }
+    let target = if global {
+        env.clone()
+    } else if shell.function_depth > 0 {
+        shell
+            .local_frames
+            .last()
+            .cloned()
+            .unwrap_or_else(|| env.clone())
+    } else {
+        env.clone()
+    };
+    for item in names {
+        if print_mode {
+            if let Some(value) = env.borrow().get(item.as_str()) {
+                match value {
+                    Value::Array(items) => {
+                        let rendered: Vec<String> = items
+                            .borrow()
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, slot)| {
+                                slot.as_ref().map(|v| format!("[{idx}]=\"{v}\""))
+                            })
+                            .collect();
+                        shell.emit(&format!("declare -a {}=({})\n", item, rendered.join(" ")));
+                    }
+                    Value::Assoc(pairs) => {
+                        let rendered: Vec<String> = pairs
+                            .borrow()
+                            .iter()
+                            .map(|(k, v)| format!("[{k}]=\"{v}\""))
+                            .collect();
+                        shell.emit(&format!("declare -A {}=({})\n", item, rendered.join(" ")));
+                    }
+                    other => shell.emit(&format!("declare -- {}=\"{}\"\n", item, other.to_text())),
+                }
+            }
+            continue;
+        }
+        if let Some((name, value)) = item.split_once('=') {
+            if !is_valid_shell_name(name) {
+                eprintln!("rsh: declare: `{item}`: not a valid identifier");
+                shell.last_status = 1;
+                return Ok(Value::Nil);
+            }
+            if indexed || assoc {
+                crate::lang::arrays::declare_in(&target, name, assoc, false);
+            } else if global {
+                target
+                    .borrow_mut()
+                    .define_global(name, Value::Str(value.to_string()));
+            } else {
+                assign_var(&target, name, Value::Str(value.to_string()));
+            }
+            continue;
+        }
+        let name = item.as_str();
         if !is_valid_shell_name(name) {
-            eprintln!("rsh: local: `{arg}`: not a valid identifier");
+            eprintln!("rsh: declare: `{item}`: not a valid identifier");
             shell.last_status = 1;
             return Ok(Value::Nil);
         }
-        // A local that shadows an exported global inherits the export
-        // attribute (bash semantics): children see the local value until the
-        // function returns and the previous environment is restored.
-        if has_value && std::env::var_os(name).is_some() {
-            crate::exec::functions::backup_process_env(shell, name);
-            // SAFETY: environment mutation happens on the shell thread.
-            unsafe {
-                std::env::set_var(name, value);
+        if indexed || assoc {
+            if global {
+                let value = if assoc {
+                    crate::lang::arrays::new_assoc()
+                } else {
+                    crate::lang::arrays::new_indexed()
+                };
+                target.borrow_mut().define_global(name, value);
+            } else {
+                crate::lang::arrays::declare_in(&target, name, assoc, false);
             }
+        } else if global {
+            target
+                .borrow_mut()
+                .define_global(name, Value::Str(String::new()));
+        } else {
+            assign_var(&target, name, Value::Str(String::new()));
         }
-        frame
-            .borrow_mut()
-            .define(name.to_string(), Value::Str(value.to_string()));
     }
     Ok(Value::Nil)
 }
@@ -1131,6 +1311,26 @@ fn bi_source(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, 
     } else {
         None
     };
+    // bash reports a sourced file as a `source` frame (only visible in
+    // FUNCNAME when called from inside a function); BASH_SOURCE records the
+    // file name and BASH_LINENO the caller line in the previous file.
+    let saved_source_name = shell.source_name.clone();
+    let call_line = shell.current_line;
+    if !shell.frames.is_empty() {
+        shell.frames.push(crate::shell::Frame {
+            name: Some("source".to_string()),
+            line: call_line,
+            source: path.clone(),
+        });
+    } else {
+        shell.frames.push(crate::shell::Frame {
+            name: None,
+            line: call_line,
+            source: path.clone(),
+        });
+    }
+    shell.source_name = path.clone();
+    shell.sync_introspection();
     let result = if program.stmts.is_empty() {
         shell.last_status = 0;
         Ok(Value::Nil)
@@ -1140,12 +1340,24 @@ fn bi_source(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, 
     if let Some(saved) = saved_positional {
         shell.positional = saved;
     }
+    shell.frames.pop();
+    shell.source_name = saved_source_name;
+    shell.sync_introspection();
     result?;
     Ok(Value::Nil)
 }
 
 fn bi_set(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
     let mut i = 0usize;
+    let print_options = |shell: &mut Shell| {
+        let onoff = |b: bool| if b { "on" } else { "off" };
+        shell.emit(&format!("errexit         {}\n", onoff(shell.errexit)));
+        shell.emit(&format!("nounset         {}\n", onoff(shell.nounset)));
+        shell.emit(&format!("pipefail        {}\n", onoff(shell.pipefail)));
+        shell.emit(&format!("xtrace          {}\n", onoff(shell.xtrace)));
+        shell.emit(&format!("noglob          {}\n", onoff(shell.noglob)));
+        shell.emit(&format!("noclobber       {}\n", onoff(shell.noclobber)));
+    };
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
@@ -1163,30 +1375,53 @@ fn bi_set(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
             return Ok(Value::Nil);
         }
         let enable = first == '-';
-        for c in chars {
-            match c {
+        let opts: Vec<char> = chars.collect();
+        if opts.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut j = 0usize;
+        while j < opts.len() {
+            match opts[j] {
                 'e' => shell.errexit = enable,
                 'u' => shell.nounset = enable,
-                'x' | 'E' | 'f' | 'v' => {}
+                'x' => shell.xtrace = enable,
+                'f' => shell.noglob = enable,
+                'C' => shell.noclobber = enable,
+                'E' | 'v' | 'h' | 'B' | 'm' => {}
                 'o' => {
-                    i += 1;
-                    let Some(name) = args.get(i) else {
-                        return Err(RshError::new("set: -o needs an option name"));
+                    let rest_is_name = j + 1 == opts.len();
+                    let name = if rest_is_name {
+                        args.get(i + 1).filter(|n| !n.starts_with(['-', '+']))
+                    } else {
+                        None
+                    };
+                    let Some(name) = name else {
+                        print_options(shell);
+                        j += 1;
+                        continue;
                     };
                     match name.as_str() {
                         "pipefail" => shell.pipefail = enable,
                         "errexit" => shell.errexit = enable,
                         "nounset" => shell.nounset = enable,
-                        "xtrace" | "verbose" | "noglob" => {}
+                        "xtrace" => shell.xtrace = enable,
+                        "noglob" => shell.noglob = enable,
+                        "noclobber" => shell.noclobber = enable,
+                        "verbose" => {}
                         other => {
                             return Err(RshError::new(format!("set: invalid option '{other}'")));
                         }
                     }
+                    i += 1;
+                    j += 1;
+                    continue;
                 }
                 other => {
                     return Err(RshError::new(format!("set: invalid option '-{other}'")));
                 }
             }
+            j += 1;
         }
         i += 1;
     }
@@ -1251,8 +1486,13 @@ fn bi_eval(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, Rs
     if src.trim().is_empty() {
         return Ok(Value::Nil);
     }
-    let program = parse_program(&src)?;
-    shell.run_program_result(&program, env)
+    // bash starts `eval` source at the caller's `$LINENO`.
+    let base_line = shell.current_line;
+    let program = crate::lang::parser::parse_program_at(&src, base_line)?;
+    let saved_line = shell.current_line;
+    let result = shell.run_program_result(&program, env);
+    shell.current_line = saved_line;
+    result
 }
 
 /// Describe a command name for `type`, `command -v` and `command -V`.
@@ -1481,29 +1721,61 @@ fn bi_read(
     input: &Option<Value>,
 ) -> Result<Value, RshError> {
     let mut names: Vec<String> = Vec::new();
+    let mut array_name: Option<String> = None;
     let mut raw = false;
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "-r" => raw = true,
-            "-p" => i += 1, // prompt text, ignored in non-interactive use
-            s if s.starts_with('-') && s.len() > 1 => {
-                // Accept combined short flags such as -rs.
-                for c in s[1..].chars() {
-                    match c {
-                        'r' => raw = true,
-                        's' => {}
-                        other => {
-                            return Err(RshError::new(format!("read: invalid option '-{other}'")));
-                        }
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            while i < args.len() {
+                names.push(args[i].clone());
+                i += 1;
+            }
+            break;
+        }
+        if arg == "-a" || arg == "--array" {
+            i += 1;
+            let Some(name) = args.get(i) else {
+                return Err(RshError::new("read: -a needs an array name"));
+            };
+            array_name = Some(name.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "-p" || arg == "--prompt" {
+            // Prompt text is consumed; non-interactive reads ignore it.
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("--") {
+            for c in arg[1..].chars() {
+                match c {
+                    'r' => raw = true,
+                    's' => {}
+                    'p' => {
+                        // `-rp PROMPT`: consume the prompt word.
+                        i += 1;
+                    }
+                    'a' => {
+                        i += 1;
+                        let Some(name) = args.get(i) else {
+                            return Err(RshError::new("read: -a needs an array name"));
+                        };
+                        array_name = Some(name.clone());
+                    }
+                    other => {
+                        return Err(RshError::new(format!("read: invalid option '-{other}'")));
                     }
                 }
             }
-            other => names.push(other.to_string()),
+            i += 1;
+            continue;
         }
+        names.push(arg.to_string());
         i += 1;
     }
-    if names.is_empty() {
+    if array_name.is_none() && names.is_empty() {
         names.push("REPLY".to_string());
     }
     // Pipeline/heredoc input is authoritative: an empty stream is EOF and
@@ -1529,7 +1801,6 @@ fn bi_read(
         text.pop();
     }
     if !raw {
-        // Strip backslashes used to escape the next character.
         let mut out = String::new();
         let mut chars = text.chars();
         while let Some(c) = chars.next() {
@@ -1543,8 +1814,27 @@ fn bi_read(
         }
         text = out;
     }
+    let ifs = env
+        .borrow()
+        .get("IFS")
+        .map(|v| v.to_text())
+        .or_else(|| std::env::var("IFS").ok())
+        .unwrap_or_else(|| " \t\n".to_string());
+    let fields: Vec<String> =
+        if ifs.contains(' ') || ifs.contains('\t') || ifs.contains('\n') || ifs.is_empty() {
+            text.split_whitespace().map(str::to_string).collect()
+        } else {
+            text.split(|c| ifs.contains(c))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+    if let Some(array_name) = array_name {
+        assign_var(env, &array_name, Value::array(fields));
+        shell.last_status = 0;
+        return Ok(Value::Nil);
+    }
     let trimmed = text.trim();
-    let fields: Vec<&str> = trimmed.split_whitespace().collect();
     if names.len() == 1 {
         assign_var(env, &names[0], Value::Str(trimmed.to_string()));
     } else {
@@ -1552,7 +1842,7 @@ fn bi_read(
             let value = if idx + 1 == names.len() {
                 fields.get(idx..).map(|f| f.join(" ")).unwrap_or_default()
             } else {
-                fields.get(idx).map(|s| s.to_string()).unwrap_or_default()
+                fields.get(idx).cloned().unwrap_or_default()
             };
             assign_var(env, name, Value::Str(value));
         }
