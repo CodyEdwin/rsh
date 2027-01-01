@@ -74,6 +74,15 @@ fi'
     'printf "p q r\n" | { read -a xs; echo "${#xs[@]}"; }'
     'false | true | false; echo "${PIPESTATUS[@]} $?"'
     'set -x; PS4="[\$LINENO] "; set -f; set -C; echo "$-"; set +x'
+    # 1.7: traps, case fallthrough, parameter transforms, append assignment.
+    "trap 'echo hi' USR1; trap -p USR1; trap - USR1"
+    "trap '' INT; trap -l | head -1; trap -p"
+    "trap 'echo at=\$?' EXIT; echo body"
+    "trap 'echo hi' BOGUS; trap -p BOGUS"
+    'case x in x) echo one;& y) echo two;;& z*) echo three;; esac'
+    'v=abc; echo "${v^^} ${v^^[b]} ${v,,} ${v^} ${v,}"'
+    'v="a b"; echo "${v@Q} ${v@U} ${v@L} ${v@u} ${v@A}"'
+    'X=a; X+=b; echo "$X"; unset N; N+=c; echo "$N"'
 )
 for seed in "${seeds[@]}"; do
     # Every proper prefix (the full seed is already covered by diffcheck).

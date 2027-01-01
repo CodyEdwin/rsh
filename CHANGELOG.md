@@ -3,6 +3,46 @@
 All notable user-visible changes are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 1.7.0 — 2027-01-01
+
+Bash compatibility completion release: signal traps, `case` fallthrough,
+bash parameter transformations, `+=` on scalars, and pathname expansion of
+globs that come from an expansion.
+
+- **Signal traps.** `trap 'cmd' SIG`, `trap '' SIG` (ignore), `trap - SIG`
+  (reset), `trap -p [SIG...]`, `trap -P SIG...` (action text only) and
+  `trap -l` (signal table) with bash's operand grammar: bare `trap`/`trap --`
+  print every trap, a single operand resets that signal (an unknown one is a
+  usage error, status 2), bare `trap -` is a usage error that leaves the
+  table untouched, and `trap 'cmd' SIG1 BOGUS` applies `SIG1` and then
+  reports the bad spec with status 1. Signal specs accept numbers, bare
+  names (`USR1`), `SIG`-prefixed names and the realtime spellings
+  (`SIGRTMIN`, `SIGRTMIN+n`, `SIGRTMAX-n`, `SIGRTMAX`). Trap actions run
+  between statements and at the end of a program, so a signal that arrives
+  during the last command still runs its handler; a trap's own exit status
+  never replaces the interrupted command's. `$?` inside an `EXIT` trap is the
+  shell's exit status, `exit N` inside it overrides the status, subshells
+  keep the trap strings (`trap -p` still reports them) but reset caught traps
+  to their default disposition, and a signal ignored when the shell started
+  cannot be trapped or reset (POSIX). `trap -p` and `trap -l` output matches
+  bash byte for byte.
+- **`case` fallthrough.** `;&` runs the next arm's body without testing its
+  pattern and `;;&` keeps testing later patterns, alongside `;;`. A matching
+  arm's body decides the `case` status; no match is 0.
+- **Parameter transformations.** `${v^}`, `${v^^}`, `${v,}`, `${v,,}` (all
+  with an optional character-set pattern such as `${v^^[bc]}`), plus
+  `${v@Q}` (single-quoted), `${v@U}`, `${v@L}`, `${v@u}`, `${v@E}` (expand
+  backslash escapes), `${v@A}`, `${v@P}` and `${v@a}`. Unsupported `@`
+  operators still fail with a teaching error naming the supported ones.
+- **`+=` on scalars.** `NAME+=value` appends to a scalar (and still extends
+  arrays and associative entries), creating the variable when it is unset,
+  writing through to the process environment when the name is exported
+  (`export X; X+=b`), and honouring `unset` dropping the attribute.
+- **Globs from expansions.** Pathname expansion now applies to glob
+  metacharacters produced by an unquoted expansion: with `G='*.txt'`, `$G`
+  globs while `"$G"` and `\*` stay literal. `set -f` still disables it and a
+  pattern that matches nothing stays literal.
+
 ## 1.6.0 — 2027-01-01
 
 Bash data and diagnostics release: indexed and associative arrays,

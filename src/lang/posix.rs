@@ -7,7 +7,7 @@
 //! `parse_program`, because statement boundaries depend on heredoc bodies and
 //! on bash keyword blocks.
 
-use crate::lang::ast::Span;
+use crate::lang::ast::{CaseTerminator, Span};
 use crate::lang::parser::ParseError;
 
 /// One heredoc body extracted from a command line.
@@ -432,7 +432,10 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, ParseError> {
             }
         }
         if let Some(q) = quote {
-            if q == b'"' && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            // `\$` escapes the dollar, so `"\${...}"` is literal text: do not
+            // treat the braced text as a parameter expansion (which would also
+            // leave `escape` set and swallow the closing quote).
+            if q == b'"' && !escape && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
                 if let Some(skip) = crate::lang::cmdline::skip_braced_param(bytes, i) {
                     i = skip;
                     end = i;
@@ -1268,9 +1271,12 @@ fn clause_program_at(
     crate::lang::parser::parse_program_commands_at(trimmed, line)
 }
 
-/// Find the end of a case arm body: either a top-level `;;` or the closing
-/// `esac`. Returns `(body_end, next_index, is_esac)`.
-fn find_case_boundary(src: &str, from: usize) -> Result<(usize, usize, bool), ParseError> {
+/// Find the end of a case arm body: a top-level `;;`, `;&`, `;;&` or the
+/// closing `esac`. Returns `(body_end, next_index, terminator, is_esac)`.
+fn find_case_boundary(
+    src: &str,
+    from: usize,
+) -> Result<(usize, usize, crate::lang::ast::CaseTerminator, bool), ParseError> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = from;
@@ -1340,22 +1346,18 @@ fn find_case_boundary(src: &str, from: usize) -> Result<(usize, usize, bool), Pa
                 continue;
             }
             b';' => {
-                if bytes.get(i + 1) == Some(&b';') && stack.is_empty() {
-                    if bytes.get(i + 2) == Some(&b'&') {
-                        return Err(err(
-                            "case fallthrough ';;&' is not supported",
-                            Span::new(i, i + 3),
-                            false,
-                        ));
+                if stack.is_empty() {
+                    // `;;&` must be checked before `;;`; `;&` falls through to
+                    // the next arm's body without testing its pattern.
+                    if bytes.get(i + 1) == Some(&b';') && bytes.get(i + 2) == Some(&b'&') {
+                        return Ok((i, i + 3, CaseTerminator::Continue, false));
                     }
-                    return Ok((i, i + 2, false));
-                }
-                if bytes.get(i + 1) == Some(&b'&') && stack.is_empty() {
-                    return Err(err(
-                        "case fallthrough ';&' is not supported",
-                        Span::new(i, i + 2),
-                        false,
-                    ));
+                    if bytes.get(i + 1) == Some(&b';') {
+                        return Ok((i, i + 2, CaseTerminator::Break, false));
+                    }
+                    if bytes.get(i + 1) == Some(&b'&') {
+                        return Ok((i, i + 2, CaseTerminator::Fallthrough, false));
+                    }
                 }
                 at_cmd = true;
                 i += 1;
@@ -1409,7 +1411,7 @@ fn find_case_boundary(src: &str, from: usize) -> Result<(usize, usize, bool), Pa
                 let (word, j) = word_at(src, i);
                 if at_cmd {
                     if stack.is_empty() && word == "esac" {
-                        return Ok((i, j, true));
+                        return Ok((i, j, CaseTerminator::Break, true));
                     }
                     match word {
                         "if" => {
@@ -1636,12 +1638,13 @@ fn parse_case(src: &str, after: usize, span: Span, base_line: usize) -> Result<S
         if !closed {
             return Err(err("case pattern needs ')'", Span::new(cursor, len), true));
         }
-        let (body_end, next, is_esac) = find_case_boundary(src, k)?;
+        let (body_end, next, terminator, is_esac) = find_case_boundary(src, k)?;
         let body = clause_program_at(src, k, body_end, base_line)?;
         arms.push(CaseArm {
             patterns,
             body,
             span: Span::new(cursor, body_end),
+            terminator,
         });
         if is_esac {
             return Ok(Stmt::Case { word, arms, span });

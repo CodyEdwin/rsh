@@ -6,6 +6,7 @@ pub mod expand;
 pub mod functions;
 pub mod jobs;
 pub mod subshell;
+pub mod traps;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -57,6 +58,15 @@ pub struct PlannedExternal {
 }
 
 #[derive(Clone, Debug)]
+/// One `NAME=value` / `NAME+=value` word in a bare-assignment stage: the name,
+/// the raw (unexpanded) value text, and whether the operator was `+=`.
+pub struct AssignPair {
+    pub name: String,
+    pub raw: String,
+    pub append: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum PlannedStage {
     Expr(Expr),
     Builtin {
@@ -89,10 +99,11 @@ pub enum PlannedStage {
     },
     /// A command stage that is nothing but `NAME=value` words. Bash assigns
     /// these to the shell itself (`X=1 && ...`, `X=1 | cat`, `X=1 &`), unlike a
-    /// true prefix assignment which needs a command word. Each pair is
-    /// `(name, raw value)`, expanded when the stage actually runs.
+    /// true prefix assignment which needs a command word. Each pair carries the
+    /// raw value, expanded when the stage actually runs, and whether the
+    /// operator was `+=` (append) rather than `=`.
     Assign {
-        pairs: Vec<(String, String)>,
+        pairs: Vec<AssignPair>,
         redirs: Vec<PlannedRedir>,
     },
 }
@@ -238,10 +249,16 @@ fn plan_command_stage(
     // assigns them to the shell itself, so they become an `Assign` stage with
     // values expanded when it runs. Otherwise they are prefix assignments that
     // apply only to this one command.
-    let mut leading: Vec<(String, String)> = Vec::new();
+    let mut leading: Vec<AssignPair> = Vec::new();
     let mut idx = 0usize;
-    while let Some((name, value_raw)) = words.get(idx).and_then(|w| split_env_assignment(&w.raw)) {
-        leading.push((name.to_string(), value_raw.to_string()));
+    while let Some((name, value_raw, append)) =
+        words.get(idx).and_then(|w| split_env_assignment(&w.raw))
+    {
+        leading.push(AssignPair {
+            name: name.to_string(),
+            raw: value_raw.to_string(),
+            append,
+        });
         idx += 1;
     }
     let bare_assigns = if idx > 0 && idx == words.len() {
@@ -249,10 +266,21 @@ fn plan_command_stage(
         words.clear();
         leading
     } else {
-        for (i, (name, raw)) in leading.into_iter().enumerate() {
+        for (i, pair) in leading.into_iter().enumerate() {
             let span = words[i].span;
-            let expanded = expand::expand_word(shell, env, &raw, span)?;
-            env_overrides.push((name, expanded.text));
+            let expanded = expand::expand_word(shell, env, &pair.raw, span)?;
+            // A prefix `NAME+=value cmd` is a prefix assignment only: bash
+            // appends within the temporary environment, never to the shell.
+            let text = if pair.append {
+                let current = env.borrow().get(&pair.name).map(|v| v.to_text());
+                match current {
+                    Some(existing) => format!("{existing}{}", expanded.text),
+                    None => expanded.text,
+                }
+            } else {
+                expanded.text
+            };
+            env_overrides.push((pair.name, text));
         }
         words.drain(0..idx);
         Vec::new()
@@ -442,9 +470,10 @@ fn escape_ere_literal(value: &str) -> String {
     out
 }
 
-/// Split `NAME=value...` into the name and raw value text. Only a leading
-/// unquoted identifier followed immediately by `=` qualifies.
-fn split_env_assignment(raw: &str) -> Option<(&str, &str)> {
+/// Split `NAME=value...` / `NAME+=value...` into the name, the raw value text
+/// and whether the operator was `+=`. Only a leading unquoted identifier
+/// immediately followed by `=` or `+=` qualifies.
+fn split_env_assignment(raw: &str) -> Option<(&str, &str, bool)> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
         return None;
@@ -453,10 +482,47 @@ fn split_env_assignment(raw: &str) -> Option<(&str, &str)> {
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
     }
-    if bytes.get(i) == Some(&b'=') {
-        Some((&raw[..i], &raw[i + 1..]))
+    if bytes.get(i) == Some(&b'+') && bytes.get(i + 1) == Some(&b'=') {
+        Some((&raw[..i], &raw[i + 2..], true))
+    } else if bytes.get(i) == Some(&b'=') {
+        Some((&raw[..i], &raw[i + 1..], false))
     } else {
         None
+    }
+}
+
+/// Append `value` to a variable that may already exist, following bash's
+/// `NAME+=value` rules: scalar concatenation for a plain variable, append to
+/// element 0 for an indexed array, and key `0` for an associative array.
+pub(crate) fn append_shell_value(existing: Option<Value>, value: String) -> Value {
+    match existing {
+        Some(Value::Array(rc)) => {
+            // Bash appends a scalar RHS to *element 0* of an indexed array
+            // (`a=(x y); a+=W` -> a[0]=xW), creating index 0 when the array is
+            // empty or sparse.
+            {
+                let mut items = rc.borrow_mut();
+                if items.is_empty() {
+                    items.push(None);
+                }
+                let slot = items[0].get_or_insert_with(String::new);
+                slot.push_str(&value);
+            }
+            Value::Array(rc)
+        }
+        Some(Value::Assoc(rc)) => {
+            // Bash: `m+=W` sets key 0 on an associative array.
+            {
+                let mut pairs = rc.borrow_mut();
+                match pairs.iter_mut().find(|(k, _)| k == "0") {
+                    Some((_, v)) => v.push_str(&value),
+                    None => pairs.push(("0".to_string(), value)),
+                }
+            }
+            Value::Assoc(rc)
+        }
+        Some(other) => Value::Str(format!("{}{value}", other.to_text())),
+        None => Value::Str(value),
     }
 }
 
@@ -466,19 +532,20 @@ fn split_env_assignment(raw: &str) -> Option<(&str, &str)> {
 pub(crate) fn run_assign_stage(
     shell: &mut Shell,
     env: &EnvRef,
-    pairs: &[(String, String)],
+    pairs: &[AssignPair],
 ) -> Result<(), RshError> {
     // bash: a bare assignment's status is its last command substitution's, or
     // 0 when there is none (`false; X=1` is 0, `X=$(exit 3)` is 3).
     shell.last_subst_status = None;
-    for (name, raw) in pairs {
-        let value = crate::exec::expand::expand_target(shell, env, raw, Span::default())?;
-        let mut scope = env.borrow_mut();
-        if scope.in_function_scope() {
-            scope.assign_shell(name, Value::Str(value));
+    for pair in pairs {
+        let value = crate::exec::expand::expand_target(shell, env, &pair.raw, Span::default())?;
+        let resolved = if pair.append {
+            let existing = env.borrow().get(&pair.name);
+            append_shell_value(existing, value)
         } else {
-            scope.assign(name, Value::Str(value));
-        }
+            Value::Str(value)
+        };
+        shell.assign_shell_var(env, &pair.name, resolved);
     }
     shell.last_status = shell.last_subst_status.take().unwrap_or(0);
     Ok(())
@@ -538,7 +605,10 @@ fn trace_stage_text(stage: &PlannedStage) -> String {
         PlannedStage::Compound(_) => "(compound)".to_string(),
         PlannedStage::Assign { pairs, .. } => pairs
             .iter()
-            .map(|(name, raw)| format!("{name}={raw}"))
+            .map(|p| {
+                let op = if p.append { "+=" } else { "=" };
+                format!("{}{op}{}", p.name, p.raw)
+            })
             .collect::<Vec<_>>()
             .join(" "),
         PlannedStage::Expr(_) => "<expr>".to_string(),
@@ -1116,7 +1186,7 @@ fn run_external_pipeline(
             env: Vec<(String, String)>,
         },
         Assign {
-            pairs: Vec<(String, String)>,
+            pairs: Vec<AssignPair>,
             redirs: Vec<PlannedRedir>,
         },
     }
@@ -1161,7 +1231,10 @@ fn run_external_pipeline(
             }
             Proc::Assign { pairs, .. } => pairs
                 .iter()
-                .map(|(name, raw)| format!("{name}={raw}"))
+                .map(|p| {
+                    let op = if p.append { "+=" } else { "=" };
+                    format!("{}{op}{}", p.name, p.raw)
+                })
                 .collect::<Vec<_>>()
                 .join(" "),
         })
@@ -1771,6 +1844,7 @@ fn preserves_status(name: &str) -> bool {
             | "shift"
             | "local"
             | "return"
+            | "trap"
     )
 }
 

@@ -41,6 +41,14 @@ impl Shell {
     pub fn exec_program(&mut self, program: &Program, env: &EnvRef) -> Result<Flow, RshError> {
         let mut result = Value::Nil;
         for (idx, stmt) in program.stmts.iter().enumerate() {
+            // Deliver any signal trap that arrived while the previous
+            // statement ran (bash runs traps between commands).
+            if !self.signal_traps.is_empty() {
+                self.run_pending_traps(env);
+                if self.exit_requested.is_some() {
+                    break;
+                }
+            }
             if let Some(line) = program.lines.get(idx) {
                 self.current_line = *line;
             }
@@ -67,6 +75,12 @@ impl Shell {
                 self.exit_requested = Some(self.last_status);
                 break;
             }
+        }
+        // A signal that arrived during the last statement still runs its trap
+        // before the program finishes (bash runs traps between commands, and
+        // the end of the program is such a boundary).
+        if !self.signal_traps.is_empty() {
+            self.run_pending_traps(env);
         }
         Ok(Flow::Normal(result))
     }
@@ -146,17 +160,24 @@ impl Shell {
                 }
                 Ok(Flow::Normal(Value::Nil))
             }
-            Stmt::ShellAssign { name, word, .. } => {
+            Stmt::ShellAssign {
+                name, append, word, ..
+            } => {
                 self.last_subst_status = None;
                 let value = crate::exec::expand::expand_target(self, env, &word.raw, word.span)?;
-                crate::exec::xtrace_line(self, &format!("{name}={value}"));
-                let mut scope = env.borrow_mut();
-                if scope.in_function_scope() {
-                    scope.assign_shell(name, Value::Str(value));
+                let existing = { env.borrow().get(name) };
+                let value = if *append {
+                    crate::exec::append_shell_value(existing, value)
                 } else {
-                    scope.assign(name, Value::Str(value));
-                }
-                drop(scope);
+                    Value::Str(value)
+                };
+                let is_append = *append;
+                let text = value.to_text();
+                crate::exec::xtrace_line(
+                    self,
+                    &format!("{name}{}={text}", if is_append { "+" } else { "" }),
+                );
+                self.assign_shell_var(env, name, value);
                 // bash: a bare assignment's status is its last command
                 // substitution's, or 0 when there is none.
                 self.last_status = self.last_subst_status.take().unwrap_or(0);
@@ -392,7 +413,10 @@ impl Shell {
             }
             Stmt::Case { word, arms, .. } => {
                 let value = crate::exec::expand::expand_target(self, env, &word.raw, word.span)?;
-                for arm in arms {
+                // bash: `;;` stops, `;&` runs the next arm's body without
+                // testing its pattern, `;;&` keeps testing later patterns.
+                let mut matched_idx: Option<usize> = None;
+                for (idx, arm) in arms.iter().enumerate() {
                     for pattern in &arm.patterns {
                         let pat = crate::exec::expand::expand_target(
                             self,
@@ -405,13 +429,72 @@ impl Shell {
                             Err(_) => pat == value,
                         };
                         if matched {
-                            self.last_status = 0;
-                            return self.exec_program(&arm.body, env);
+                            matched_idx = Some(idx);
+                            break;
+                        }
+                    }
+                    if matched_idx.is_some() {
+                        break;
+                    }
+                }
+                let Some(start) = matched_idx else {
+                    self.last_status = 0;
+                    return Ok(Flow::Normal(Value::Nil));
+                };
+                let mut idx = start;
+                let mut flow = Flow::Normal(Value::Nil);
+                loop {
+                    let arm = &arms[idx];
+                    self.last_status = 0;
+                    match self.exec_program(&arm.body, env)? {
+                        Flow::Normal(_) => {}
+                        other => {
+                            flow = other;
+                            break;
+                        }
+                    }
+                    match arm.terminator {
+                        crate::lang::ast::CaseTerminator::Break => break,
+                        // `;&`: the next arm runs unconditionally.
+                        crate::lang::ast::CaseTerminator::Fallthrough => {
+                            if idx + 1 >= arms.len() {
+                                break;
+                            }
+                            idx += 1;
+                            continue;
+                        }
+                        // `;;&`: continue testing the remaining patterns.
+                        crate::lang::ast::CaseTerminator::Continue => {
+                            let mut next: Option<usize> = None;
+                            for (cand, arm) in arms.iter().enumerate().skip(idx + 1) {
+                                for pattern in &arm.patterns {
+                                    let pat = crate::exec::expand::expand_target(
+                                        self,
+                                        env,
+                                        &pattern.raw,
+                                        pattern.span,
+                                    )?;
+                                    let matched = match glob::Pattern::new(&pat) {
+                                        Ok(p) => p.matches(&value),
+                                        Err(_) => pat == value,
+                                    };
+                                    if matched {
+                                        next = Some(cand);
+                                        break;
+                                    }
+                                }
+                                if next.is_some() {
+                                    break;
+                                }
+                            }
+                            match next {
+                                Some(n) => idx = n,
+                                None => break,
+                            }
                         }
                     }
                 }
-                self.last_status = 0;
-                Ok(Flow::Normal(Value::Nil))
+                Ok(flow)
             }
             Stmt::Return(expr) => {
                 let value = match expr {
@@ -633,6 +716,32 @@ impl Shell {
                             out.push('\\');
                             out.push(other);
                         }
+                    }
+                    if next == '$' && chars.get(i + 2) == Some(&'{') {
+                        // `"\${...}"` is a literal `${...}`: the escaped `$`
+                        // must not start a parameter expansion or rsh `{...}`
+                        // interpolation of the braces that follow.
+                        let mut depth = 0usize;
+                        let mut j = i + 2;
+                        while j < chars.len() {
+                            match chars[j] {
+                                '{' => depth += 1,
+                                '}' => {
+                                    depth -= 1;
+                                    out.push(chars[j]);
+                                    j += 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            out.push(chars[j]);
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
                     }
                 }
                 i += 2;

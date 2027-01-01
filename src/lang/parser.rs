@@ -467,6 +467,11 @@ fn looks_like_assignment(s: &str) -> bool {
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
     }
+    // `NAME+=value` (bash append assignment) binds the operator directly to the
+    // name; `x += 1` is never a shell assignment.
+    if bytes.get(i) == Some(&b'+') && bytes.get(i + 1) == Some(&b'=') {
+        return true;
+    }
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
@@ -592,13 +597,15 @@ fn is_env_prefix_command(s: &str) -> bool {
     if !looks_like_assignment(s) {
         return false;
     }
-    // The first word must bind `=` directly to the name (no `x = 1`).
+    // The first word must bind `=`/`+=` directly to the name (no `x = 1`).
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
     }
-    if bytes.get(i) != Some(&b'=') {
+    let bound = bytes.get(i) == Some(&b'=')
+        || (bytes.get(i) == Some(&b'+') && bytes.get(i + 1) == Some(&b'='));
+    if !bound {
         return false;
     }
     let end = first_word_end(s);
@@ -2014,9 +2021,9 @@ fn parse_statement_at(src: &str, mode: Mode, base_line: usize) -> Result<Stmt, P
         parser.expect_end()?;
         return Ok(stmt);
     }
-    /// True for `NAME=value` with no whitespace before `=` (bash-style
-    /// assignment). Returns `(name, raw_value)`.
-    fn split_shell_assignment(s: &str) -> Option<(&str, &str)> {
+    /// True for `NAME=value` / `NAME+=value` with no whitespace before the
+    /// operator (bash-style assignment). Returns `(name, append, raw_value)`.
+    fn split_shell_assignment(s: &str) -> Option<(&str, bool, &str)> {
         let bytes = s.as_bytes();
         if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
             return None;
@@ -2025,18 +2032,22 @@ fn parse_statement_at(src: &str, mode: Mode, base_line: usize) -> Result<Stmt, P
         while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
             i += 1;
         }
-        if bytes.get(i) == Some(&b'=') {
-            Some((&s[..i], &s[i + 1..]))
+        if bytes.get(i) == Some(&b'+') && bytes.get(i + 1) == Some(&b'=') {
+            Some((&s[..i], true, &s[i + 2..]))
+        } else if bytes.get(i) == Some(&b'=') {
+            Some((&s[..i], false, &s[i + 1..]))
         } else {
             None
         }
     }
 
-    if let Some((name, value)) = split_shell_assignment(source) {
+    if let Some((name, append, value)) = split_shell_assignment(source) {
         if !is_env_prefix_command(source) {
+            let value_offset = source.len() - value.len();
             return Ok(Stmt::ShellAssign {
                 name: name.to_string(),
-                word: Word::new(value, Span::new(name.len() + 1, source.len())),
+                append,
+                word: Word::new(value, Span::new(value_offset, source.len())),
                 span: Span::new(0, source.len()),
             });
         }

@@ -152,7 +152,7 @@ check param-alt 'x=set; echo ${x:+alt} "[${UNSET:+alt}]"' 'alt []' 0
 check param-error 'echo ${UNSET:?must be set}' '' 1 'must be set'
 check param-len 'x=abc; echo ${#x}' '3' 0
 check param-empty-vs-unset 'x=""; echo "[${x-default}][${x:-default}]"' '[][default]' 0
-check param-unsupported 'echo ${x^}' '' 1 'unsupported'
+check param-unsupported 'x=abc; echo ${x^}' 'Abc' 0
 check ansi-n 'echo $'"'"'a\nb\tc'"'"'' $'a\nb\tc' 0
 check ansi-hex 'echo $'"'"'\x41\x42'"'"'' 'AB' 0
 check ansi-octal 'echo $'"'"'\101\102'"'"'' 'AB' 0

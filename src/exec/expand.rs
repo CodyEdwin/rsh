@@ -29,6 +29,38 @@ pub struct ExpandedWord {
     pub split: bool,
     /// A quoted array `"${arr[@]}"` appeared: keep empty elements when splitting.
     pub preserve_empty: bool,
+    /// Per-character (aligned with `text.chars()`) flag: this character is a
+    /// glob metacharacter produced by an unquoted context, so it may take part
+    /// in pathname expansion. `*` from `"*"`, `\*`, `'*'` or a quoted expansion
+    /// is left `false` and stays literal.
+    glob_active: Vec<bool>,
+}
+
+/// Push `text` into the output buffer and extend the per-character glob mask
+/// with `active` for each character.
+fn push_text(out: &mut String, mask: &mut Vec<bool>, text: &str, active: bool) {
+    out.push_str(text);
+    mask.extend(std::iter::repeat_n(active, text.chars().count()));
+}
+
+/// Push a single character with an explicit glob-eligibility flag.
+fn push_char(out: &mut String, mask: &mut Vec<bool>, ch: char, active: bool) {
+    out.push(ch);
+    mask.push(active);
+}
+
+/// Push a word-splitting marker: one character, never glob-eligible.
+fn push_split_mark(out: &mut String, mask: &mut Vec<bool>) {
+    push_char(out, mask, SPLIT_MARK, false);
+}
+
+/// Escape a literal glob metacharacter for the `glob` crate, which has no
+/// backslash escape (`*` -> `[*]`, and so on).
+fn escape_glob_char(ch: char) -> String {
+    match ch {
+        '*' | '?' | '[' | ']' => format!("[{ch}]"),
+        other => other.to_string(),
+    }
 }
 
 fn lookup_var(shell: &Shell, env: &EnvRef, name: &str) -> Option<String> {
@@ -321,6 +353,168 @@ fn char_boundaries(s: &str) -> Vec<usize> {
     let mut v: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
     v.push(s.len());
     v
+}
+
+/// The operator, scope and `end` index for a `${v^^}`-style transform.
+struct CaseModify<'a> {
+    op: &'a str,
+    all: bool,
+    arg: &'a str,
+    end: usize,
+}
+
+/// `${v^}`, `${v^^}`, `${v,}`, `${v,,}`: bash's case transforms. Without a
+/// pattern only the first character is changed; with a doubled operator, or a
+/// `[pat]` pattern, every matching character is. `${v^^pat}` restricts the
+/// transform to characters matching `pat` (bash treats the pattern as a set).
+fn case_modify(
+    shell: &mut Shell,
+    env: &EnvRef,
+    name_value: &Option<String>,
+    name: &str,
+    span: Span,
+    spec: CaseModify<'_>,
+) -> Result<(String, usize), RshError> {
+    let CaseModify { op, all, arg, end } = spec;
+    if name_value.is_none() && shell.nounset {
+        return Err(RshError::at(format!("undefined variable: {name}"), span));
+    }
+    let value = name_value.clone().unwrap_or_default();
+    // The argument is either empty (transform everything) or a `[pat]`
+    // character set limiting which characters change.
+    let pattern = if arg.is_empty() {
+        None
+    } else if let Some(inner) = arg.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(expand_word_inner(shell, env, inner, span, false)?.text)
+    } else {
+        Some(expand_word_inner(shell, env, arg, span, false)?.text)
+    };
+    let mut out = String::with_capacity(value.len());
+    let mut changed_one = false;
+    for ch in value.chars() {
+        let eligible = match &pattern {
+            None => true,
+            Some(p) => char_matches_set(p, ch),
+        };
+        let apply = eligible && (all || !changed_one);
+        let mapped = if apply {
+            changed_one = true;
+            if op.starts_with('^') {
+                ch.to_uppercase().next().unwrap_or(ch)
+            } else {
+                ch.to_lowercase().next().unwrap_or(ch)
+            }
+        } else {
+            ch
+        };
+        out.push(mapped);
+    }
+    Ok((out, end))
+}
+
+/// Does a single character match a bash pattern set (`[pat]` contents)?
+fn char_matches_set(pattern: &str, ch: char) -> bool {
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    for candidate in pattern.chars() {
+        let mut b = [0u8; 4];
+        let c = candidate.encode_utf8(&mut b);
+        if c == s {
+            return true;
+        }
+        let bracket = format!("[{candidate}]");
+        if glob_matches(&bracket, s) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `${v@Q}`/`${v@U}`/`${v@L}`/`${v@u}`/`${v@E}`/`${v@A}`: bash's parameter
+/// transformation operators.
+fn transform_param(
+    shell: &mut Shell,
+    env: &EnvRef,
+    name_value: &Option<String>,
+    name: &str,
+    span: Span,
+    op: &str,
+    end: usize,
+) -> Result<(String, usize), RshError> {
+    if name_value.is_none() && shell.nounset {
+        return Err(RshError::at(format!("undefined variable: {name}"), span));
+    }
+    let value = name_value.clone().unwrap_or_default();
+    match op {
+        // Quote the value the way bash would re-read it: single quotes, with
+        // an embedded single quote escaped as `'\''`.
+        "Q" => Ok((bash_quote(&value), end)),
+        "U" => Ok((value.to_uppercase(), end)),
+        "L" => Ok((value.to_lowercase(), end)),
+        "u" => {
+            let mut chars = value.chars();
+            let out = match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            };
+            Ok((out, end))
+        }
+        // `${v@E}` expands backslash escapes in the value.
+        "E" => Ok((unescape_backslashes(shell, env, &value), end)),
+        // `${v@A}` renders the assignment that recreates the variable.
+        "A" => Ok((format!("{name}={}", bash_quote(&value)), end)),
+        // `${v@P}`: the value as a prompt string (rsh keeps it literal).
+        "P" => Ok((value, end)),
+        // `${v@a}`: the variable's attributes (rsh tracks only export).
+        "a" => Ok((
+            if shell.is_exported(name) {
+                "x".to_string()
+            } else {
+                String::new()
+            },
+            end,
+        )),
+        other => Err(RshError::at(
+            format!(
+                "unsupported parameter transformation '${{{name}@{other}}}'; supported: @Q, @U, @L, @u, @E, @A, @P, @a (or use `bash -c` for the rest)"
+            ),
+            span,
+        )),
+    }
+}
+
+/// Quote a string the way bash's `${v@Q}` does: wrap in single quotes and
+/// escape an embedded single quote as `'\''`.
+fn bash_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Expand C-style backslash escapes (`${v@E}`).
+fn unescape_backslashes(_shell: &mut Shell, _env: &EnvRef, value: &str) -> String {
+    // bash's `${v@E}` expands the value as if it were a `$'...'` string:
+    // `\n`, `\t`, `\\`, `\xHH`, and so on.
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut j = 0;
+    while j < chars.len() {
+        if chars[j] == '\\' && j + 1 < chars.len() {
+            j = decode_ansi_c_escape(&chars, j, &mut out);
+        } else {
+            out.push(chars[j]);
+            j += 1;
+        }
+    }
+    out
 }
 
 fn remove_prefix_pattern(value: &str, pattern: &str, longest: bool) -> String {
@@ -876,6 +1070,27 @@ pub(crate) fn eval_braced_param(
     let expand_arg = |shell: &mut Shell, arg: &str| -> Result<String, RshError> {
         Ok(expand_word_inner(shell, env, arg, span, false)?.text)
     };
+    // Case modification: `${v^}`, `${v^^}`, `${v,}`, `${v,,}` with an optional
+    // character-set pattern.
+    for (op, all) in [("^^", true), (",,", true), ("^", false), (",", false)] {
+        if let Some(arg) = rest.strip_prefix(op) {
+            return case_modify(
+                shell,
+                env,
+                &name_value,
+                name,
+                span,
+                CaseModify { op, all, arg, end },
+            );
+        }
+    }
+    // Transformation operators: `${v@Q}`, `${v@U}`, `${v@L}`, `${v@u}`,
+    // `${v@E}`, `${v@A}`, `${v@P}`, `${v@a}`.
+    if let Some(spec) = rest.strip_prefix('@')
+        && spec.len() == 1
+    {
+        return transform_param(shell, env, &name_value, name, span, spec, end);
+    }
     // Pattern removal: %%/%, ##/#.
     for (prefix, kind) in [("%%", 's'), ("%", 's'), ("##", 'p'), ("#", 'p')] {
         if let Some(arg) = rest.strip_prefix(prefix) {
@@ -936,6 +1151,11 @@ pub(crate) fn eval_braced_param(
             anchor_end,
         );
         return Ok((out, end));
+    }
+    // Multi-character `@` specs (e.g. `${v@XY}`) reach here and are reported
+    // by `transform_param` as unsupported.
+    if let Some(op) = rest.strip_prefix('@') {
+        return transform_param(shell, env, &name_value, name, span, op, end);
     }
     let (op, arg) = if let Some(arg) = rest.strip_prefix(":-") {
         (":-", arg)
@@ -1278,7 +1498,7 @@ fn expand_word_inner(
 ) -> Result<ExpandedWord, RshError> {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::new();
-    let mut glob = false;
+    let mut mask: Vec<bool> = Vec::new();
     let mut split = false;
     let mut preserve_empty = false;
     let mut i = 0usize;
@@ -1286,7 +1506,8 @@ fn expand_word_inner(
     // Tilde expansion only applies to an unquoted leading `~` or `~/...`.
     if chars.first() == Some(&'~') && (chars.len() == 1 || chars.get(1) == Some(&'/')) {
         if let Ok(home) = std::env::var("HOME") {
-            out.push_str(&home);
+            // The home path is a literal path, never a glob pattern.
+            push_text(&mut out, &mut mask, &home, false);
             i = 1;
         }
     }
@@ -1298,7 +1519,8 @@ fn expand_word_inner(
                 if i + 1 < chars.len() {
                     let next = chars[i + 1];
                     if next != '\n' {
-                        out.push(next);
+                        // A backslash-escaped character is quoted: never a glob.
+                        push_char(&mut out, &mut mask, next, false);
                     }
                     i += 2;
                 } else {
@@ -1314,7 +1536,7 @@ fn expand_word_inner(
                         i += 1;
                         break;
                     }
-                    out.push(chars[i]);
+                    push_char(&mut out, &mut mask, chars[i], false);
                     i += 1;
                 }
                 if !closed {
@@ -1376,13 +1598,13 @@ fn expand_word_inner(
                     if split_substitutions {
                         for (n, arg) in shell.positional.iter().enumerate() {
                             if n > 0 {
-                                out.push(SPLIT_MARK);
+                                push_split_mark(&mut out, &mut mask);
                             }
-                            out.push_str(arg);
+                            push_text(&mut out, &mut mask, arg, false);
                         }
                         split = true;
                     } else {
-                        out.push_str(&positional_joined(shell));
+                        push_text(&mut out, &mut mask, &positional_joined(shell), false);
                     }
                     continue;
                 }
@@ -1396,7 +1618,7 @@ fn expand_word_inner(
                     split = true;
                     preserve_empty = true;
                 }
-                out.push_str(&expanded);
+                push_text(&mut out, &mut mask, &expanded, false);
             }
             '$' if chars.get(i + 1) == Some(&'\'') => {
                 // ANSI-C quoting: `$'...'` decodes backslash escapes.
@@ -1422,27 +1644,28 @@ fn expand_word_inner(
                 if !closed {
                     return Err(RshError::at("unterminated $'...' string", span));
                 }
-                out.push_str(&text);
+                // ANSI-C quotes are quoted text: metacharacters stay literal.
+                push_text(&mut out, &mut mask, &text, false);
                 i = j;
             }
             '$' if chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') => {
                 let value = expand_arithmetic(shell, env, &chars, &mut i, span)?;
-                out.push_str(&value);
+                push_text(&mut out, &mut mask, &value, true);
             }
             '$' if chars.get(i + 1) == Some(&'(') => {
                 let value = expand_command_subst(shell, env, &chars, &mut i, span)?;
                 if split_substitutions {
-                    append_unquoted_substitution(&mut out, &value, &mut split);
+                    append_unquoted_substitution(&mut out, &mut mask, &value, &mut split);
                 } else {
-                    out.push_str(&value);
+                    push_text(&mut out, &mut mask, &value, false);
                 }
             }
             '`' => {
                 let value = expand_backtick_subst(shell, env, &chars, &mut i, span)?;
                 if split_substitutions {
-                    append_unquoted_substitution(&mut out, &value, &mut split);
+                    append_unquoted_substitution(&mut out, &mut mask, &value, &mut split);
                 } else {
-                    out.push_str(&value);
+                    push_text(&mut out, &mut mask, &value, false);
                 }
             }
             '$' => {
@@ -1469,29 +1692,38 @@ fn expand_word_inner(
                     if expanded.contains(SPLIT_MARK) {
                         split = true;
                     }
-                    out.push_str(&expanded);
+                    // Unquoted `$var` results are eligible for pathname
+                    // expansion, matching bash (`G='*.txt'; echo $G`).
+                    push_text(&mut out, &mut mask, &expanded, true);
                 }
             }
             '<' | '>' if chars.get(i + 1) == Some(&'(') => {
                 let path = expand_process_subst(shell, env, &chars, &mut i, span)?;
-                out.push_str(&path);
+                push_text(&mut out, &mut mask, &path, false);
             }
             '*' | '?' | '[' => {
-                glob = true;
-                out.push(ch);
+                // A literal unquoted metacharacter is glob-eligible.
+                push_char(&mut out, &mut mask, ch, true);
                 i += 1;
             }
             _ => {
-                out.push(ch);
+                // Any other unquoted literal is also glob-eligible so bracket
+                // ranges (`[a-z]`, closing `]`) keep working.
+                push_char(&mut out, &mut mask, ch, true);
                 i += 1;
             }
         }
     }
+    let glob = out
+        .chars()
+        .zip(mask.iter())
+        .any(|(c, active)| *active && matches!(c, '*' | '?' | '['));
     Ok(ExpandedWord {
         text: out,
         glob,
         split,
         preserve_empty,
+        glob_active: mask,
     })
 }
 
@@ -1602,13 +1834,20 @@ pub fn expand_heredoc(
 
 /// Append an unquoted substitution result: whitespace splits it into words
 /// (marked with `SPLIT_MARK` for `expand_word_to_args`).
-fn append_unquoted_substitution(out: &mut String, value: &str, split: &mut bool) {
+fn append_unquoted_substitution(
+    out: &mut String,
+    mask: &mut Vec<bool>,
+    value: &str,
+    split: &mut bool,
+) {
     *split = true;
     for (n, word) in value.split_whitespace().enumerate() {
         if n > 0 {
-            out.push(SPLIT_MARK);
+            push_split_mark(out, mask);
         }
-        out.push_str(word);
+        // Unquoted command substitution results are word-split *and* eligible
+        // for pathname expansion, matching bash (`echo $(echo '*.txt')`).
+        push_text(out, mask, word, true);
     }
 }
 
@@ -1697,6 +1936,28 @@ fn expand_dollar(
     }
 }
 
+/// Build the glob pattern for a segment: metacharacters whose mask entry is
+/// active stay wildcards, quoted/escaped ones are replaced by their literal
+/// character class (`[*]`, `[?]`, `[[]`).
+fn build_glob_pattern(segment: &str, mask: &[bool]) -> String {
+    let mut pattern = String::new();
+    for (idx, ch) in segment.chars().enumerate() {
+        let active = mask.get(idx).copied().unwrap_or(false);
+        if active && matches!(ch, '*' | '?' | '[' | ']') {
+            pattern.push(ch);
+        } else {
+            pattern.push_str(&escape_glob_char(ch));
+        }
+    }
+    pattern
+}
+
+/// Pathname expansion over a segment whose quoted metacharacters stay literal.
+fn glob_expand_masked(segment: &str, mask: &[bool]) -> Option<Vec<String>> {
+    let pattern = build_glob_pattern(segment, mask);
+    glob_expand(&pattern)
+}
+
 fn glob_expand(pattern: &str) -> Option<Vec<String>> {
     let options = MatchOptions {
         case_sensitive: true,
@@ -1725,26 +1986,41 @@ pub fn expand_word_to_args(
     span: Span,
 ) -> Result<Vec<String>, RshError> {
     let word = expand_word(shell, env, raw, span)?;
-    let segments: Vec<String> = if word.split {
-        if word.text == SPLIT_MARK.to_string() {
-            Vec::new()
-        } else if word.preserve_empty {
-            word.text.split(SPLIT_MARK).map(str::to_string).collect()
-        } else {
-            word.text
-                .split(SPLIT_MARK)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        }
+    // Split `text` into arguments while keeping the per-character glob mask
+    // aligned with each segment (SPLIT_MARK characters are one char each).
+    let mut segments: Vec<(String, Vec<bool>)> = Vec::new();
+    if !word.split {
+        // No word splitting: the whole (possibly empty) expansion is exactly
+        // one argument, so `""` and `${UNSET:-}` still produce a word.
+        segments.push((word.text.clone(), word.glob_active.clone()));
     } else {
-        vec![word.text]
-    };
-    let mut args = Vec::new();
+        let chars: Vec<char> = word.text.chars().collect();
+        let mut cur_text = String::new();
+        let mut cur_mask: Vec<bool> = Vec::new();
+        for (idx, ch) in chars.iter().enumerate() {
+            let active = word.glob_active.get(idx).copied().unwrap_or(false);
+            if *ch == SPLIT_MARK {
+                let keep = word.preserve_empty || !cur_text.is_empty();
+                if keep {
+                    segments.push((std::mem::take(&mut cur_text), std::mem::take(&mut cur_mask)));
+                } else {
+                    cur_text.clear();
+                    cur_mask.clear();
+                }
+                continue;
+            }
+            cur_text.push(*ch);
+            cur_mask.push(active);
+        }
+        if !cur_text.is_empty() || word.preserve_empty {
+            segments.push((cur_text, cur_mask));
+        }
+    }
     let noglob = shell.noglob;
-    for segment in segments {
-        if !noglob && word.glob && segment.contains(['*', '?', '[']) {
-            if let Some(matches) = glob_expand(&segment) {
+    let mut args: Vec<String> = Vec::new();
+    for (segment, mask) in segments {
+        if !noglob && mask.iter().any(|a| *a) && segment.contains(['*', '?', '[']) {
+            if let Some(matches) = glob_expand_masked(&segment, &mask) {
                 args.extend(matches);
                 continue;
             }
@@ -1849,6 +2125,42 @@ mod tests {
         let none_pattern = format!("{}/*.nope", dir.path().display());
         let none = expand_word_to_args(&mut shell, &env, &none_pattern, Span::default()).unwrap();
         assert_eq!(none, [none_pattern]);
+    }
+
+    #[test]
+    fn glob_metacharacters_from_expansion_globs_but_quoted_ones_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.txt", "b.txt", "c.log"] {
+            std::fs::write(dir.path().join(f), "x").unwrap();
+        }
+        let mut shell = Shell::new(false);
+        let env = Env::root();
+        env.borrow_mut()
+            .define("PAT", Value::Str(format!("{}/*.txt", dir.path().display())));
+        let expected: Vec<String> = ["a.txt", "b.txt"]
+            .iter()
+            .map(|f| dir.path().join(f).to_string_lossy().into_owned())
+            .collect();
+        // Unquoted `$PAT` globs its metacharacters (bash: `G='*.txt'; echo $G`).
+        let args = expand_word_to_args(&mut shell, &env, "$PAT", Span::default()).unwrap();
+        assert_eq!(args, expected);
+        // `"$PAT"` stays literal.
+        let quoted = expand_word_to_args(&mut shell, &env, "\"$PAT\"", Span::default()).unwrap();
+        assert_eq!(quoted, [format!("{}/*.txt", dir.path().display())]);
+        // `set -f` disables pathname expansion for expansion-produced globs too.
+        shell.noglob = true;
+        let noglob = expand_word_to_args(&mut shell, &env, "$PAT", Span::default()).unwrap();
+        assert_eq!(noglob, [format!("{}/*.txt", dir.path().display())]);
+        shell.noglob = false;
+        // A literal `*` stays a wildcard next to a quoted segment.
+        let mixed = expand_word_to_args(
+            &mut shell,
+            &env,
+            &format!("{}/'*.log'", dir.path().display()),
+            Span::default(),
+        )
+        .unwrap();
+        assert_eq!(mixed, [format!("{}/*.log", dir.path().display())]);
     }
 
     #[test]

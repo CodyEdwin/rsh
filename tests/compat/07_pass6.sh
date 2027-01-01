@@ -98,7 +98,9 @@ if [ "$out" = "" ] && [ "$rc" = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)
 out=$("$R" -c "false" 2>"$WORK/.err"); rc=$?
 if [ "$out" = "" ] && [ "$rc" = 1 ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'FAIL %-38s rc=%s out=[%s] err=[%s]\n' c-false "$rc" "$out" "$(cat "$WORK/.err")"; fi
 out=$("$R" --version 2>"$WORK/.err"); rc=$?
-if [[ "$out" == rsh\ 1.6.* ]] && [ "$rc" = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'FAIL %-38s rc=%s out=[%s] err=[%s]\n' version "$rc" "$out" "$(cat "$WORK/.err")"; fi
+# Compared against the repo's VERSION file so a version bump cannot break it.
+want=$(cat "$root/VERSION" 2>/dev/null | tr -d '[:space:]')
+if [[ "$out" == "rsh $want"* ]] && [ "$rc" = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); printf 'FAIL %-38s rc=%s out=[%s] err=[%s]\n' version "$rc" "$out" "$(cat "$WORK/.err")"; fi
 out=$("$R" --bogus 2>"$WORK/.err"); rc=$?
 if [ "$rc" = 2 ] && grep -q "unknown option" "$WORK/.err"; then pass=$((pass+1)); else fail=$((fail+1)); printf 'FAIL %-38s rc=%s out=[%s] err=[%s]\n' bad-option "$rc" "$out" "$(cat "$WORK/.err")"; fi
 echo "PASS=$pass FAIL=$fail"

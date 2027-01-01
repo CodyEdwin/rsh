@@ -193,5 +193,32 @@ check_fail negative-out-of-range 'a=(x y); echo "${a[-5]}"' 'bad array subscript
 check bad-subscript-after 'a=(x y); echo "${a[-5]}" 2>/dev/null; echo next' 'next' 0
 check assoc-undeclared-string-key 'm[k]=v; echo "[${m[k]}][${m[0]}]"' '[v][v]' 0
 
+# --- scalar append (`NAME+=value`) ---
+check scalar-append 'X=a; X+=b; echo "[$X]"' '[ab]' 0
+check scalar-append-unset 'unset N; N+=5; echo "[$N]"' '[5]' 0
+check scalar-append-space 'S=f; S+=" o"; echo "[$S]"' '[f o]' 0
+check scalar-append-self 'Q=q; Q+="$Q"; echo "[$Q]"' '[qq]' 0
+check scalar-append-space 'S=f; S+=" o"; echo "[$S]"' '[f o]' 0
+check scalar-append-chain 'X=a; X+=b && echo "chain=$X"' 'chain=ab' 0
+check scalar-append-pipe 'Y=a; Y+=b | cat; echo "piped=[$Y]"' 'piped=[a]' 0
+check scalar-append-bg 'Z=c; Z+=d & wait; echo "bg=[$Z]"' 'bg=[c]' 0
+check scalar-append-dollar 'X=a; X+=$PWD; case "$X" in a/*) echo ok;; esac' 'ok' 0
+check scalar-append-empty-rhs 'X=ab; X+=; echo "[$X]"' '[ab]' 0
+check scalar-append-quoted-glob 'G=abc; G+="*"; echo "[$G]"' '[abc*]' 0
+check array-scalar-append-elem0 'a=(x y); a+=W; echo "${a[@]}"' 'xW y' 0
+check array-elem-append 'b=(p q); b[0]+=Z; echo "${b[@]}"' 'pZ q' 0
+check assoc-scalar-append-key0 'declare -A m; m[k]=v; m+=W; echo "${m[k]}|${m[0]}"' 'v|W' 0
+check scalar-append-not-a-command 'X=a; X+=b; echo "$X"' 'ab' 0
+
+# --- export attribute survives later assignments ---
+check export-then-assign 'X=a; export X; X=b; sh -c "echo \$X"' 'b' 0
+check export-inherited-reassign 'FOO=orig; export FOO; FOO=new; sh -c "echo \$FOO"' 'new' 0
+check export-append 'export E=1; E+=2; sh -c "echo \$E"' '12' 0
+check export-in-compound 'export A=1; if true; then A=2; fi; sh -c "echo \$A"' '2' 0
+check unset-drops-export 'export Y=1; unset Y; Y=2; sh -c "echo [\${Y-unset}]"' '[unset]' 0
+check export-prefix-only 'P=1; P+=2 true; echo "[$P]"' '[1]' 0
+check export-prefix-child 'X=a; X+=b sh -c "echo \$X"; echo "[$X]"' $'ab\n[a]' 0
+check export-local-no-leak 'f() { local Z=1; export Z; Z=2; sh -c "echo \$Z"; }; f; sh -c "echo [\${Z-unset}]"' $'2\n[unset]' 0
+
 echo "arrays: pass=$pass fail=$fail"
 [ "$fail" = 0 ]

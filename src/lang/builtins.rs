@@ -981,12 +981,14 @@ fn bi_export(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, 
                 return Err(RshError::new("export: empty variable name"));
             }
             let value = strip_quotes(value);
+            shell.exported.insert(name.to_string());
             assign_var(env, name, Value::Str(value.clone()));
             crate::exec::functions::export_env_var(shell, name, &value);
         } else if !item.trim().is_empty() {
             // `export NAME` marks an existing value for export by copying it
             // into the process environment when a value exists.
             let name = item.trim();
+            shell.exported.insert(name.to_string());
             if let Some(v) = env.borrow().get(name) {
                 let text = v.to_text();
                 crate::exec::functions::export_env_var(shell, name, &text);
@@ -996,11 +998,14 @@ fn bi_export(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, 
     Ok(Value::Nil)
 }
 
-fn unset_variable(env: &EnvRef, name: &str) {
+fn unset_variable(shell: &mut Shell, env: &EnvRef, name: &str) {
     // SAFETY: environment mutation happens on the shell thread.
     unsafe {
         std::env::remove_var(name);
     }
+    // bash: `unset` drops the export attribute as well, so a later plain
+    // assignment does not become visible to children.
+    shell.exported.remove(name);
     env.borrow_mut().unset_visible(name);
 }
 
@@ -1047,14 +1052,14 @@ fn bi_unset(shell: &mut Shell, env: &EnvRef, args: &[String]) -> Result<Value, R
             }
         }
         if mode_variable {
-            unset_variable(env, name);
+            unset_variable(shell, env, name);
             continue;
         }
         // Plain `unset NAME`: remove the variable if present, otherwise a
         // shell function of that name.
         let had_var = env.borrow().get(name).is_some();
         if had_var {
-            unset_variable(env, name);
+            unset_variable(shell, env, name);
         } else {
             shell.functions.remove(name);
         }
@@ -1428,26 +1433,235 @@ fn bi_set(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
     Ok(Value::Nil)
 }
 
+/// `trap [-lpP] [[action] signal_spec ...]`, matching bash's operand grammar:
+///
+/// * no operands, or `--` alone: print every trap (`trap -p` form);
+/// * `-p`: print the named traps (or all of them);
+/// * `-P`: print the *action text* of the named traps;
+/// * `-l`: list signal names and numbers;
+/// * one operand: a signal spec to reset, or a usage error when it is not a
+///   signal (`trap USR1` resets SIGHUP-free; `trap bogus` exits 2);
+/// * `action sig...` / `- sig...`: set or reset each listed signal, where an
+///   empty action (`trap '' SIG`) means "ignore".
+///
+/// Signals that were ignored when the shell started stay ignored: a
+/// non-interactive shell can neither trap nor reset them (POSIX), and bash
+/// silently keeps them that way.
 fn bi_trap(shell: &mut Shell, args: &[String]) -> Result<Value, RshError> {
+    use crate::exec::traps;
     let is_exit = |s: &str| s == "0" || s.eq_ignore_ascii_case("EXIT");
-    match args {
-        [] => {
-            if let Some(cmd) = &shell.exit_trap {
-                shell.emit(&format!("trap -- '{cmd}' EXIT\n"));
+
+    let mut print_mode = false;
+    let mut print_action = false;
+    let mut list_only = false;
+    let mut saw_dashdash = false;
+    let mut rest = args;
+    while let Some(first) = rest.first() {
+        match first.as_str() {
+            "-p" => {
+                print_mode = true;
+                rest = &rest[1..];
             }
-        }
-        [first, rest @ ..] if first == "-" => {
-            if rest.iter().any(|s| is_exit(s)) {
-                shell.exit_trap = None;
+            "-P" => {
+                print_action = true;
+                rest = &rest[1..];
             }
+            "-l" => {
+                list_only = true;
+                rest = &rest[1..];
+            }
+            "--" => {
+                saw_dashdash = true;
+                rest = &rest[1..];
+                break;
+            }
+            _ => break,
         }
-        [cmd, rest @ ..] if !rest.is_empty() && rest.iter().any(|s| is_exit(s)) => {
-            shell.exit_trap = Some(cmd.clone());
-        }
-        // Signal traps without EXIT are accepted as no-ops for now.
-        _ => {}
     }
+
+    if list_only {
+        shell.emit(&traps::signal_listing());
+        shell.last_status = 0;
+        return Ok(Value::Nil);
+    }
+
+    // `trap` / `trap --` / `trap -p` with nothing else print all traps.
+    if rest.is_empty() {
+        if print_action {
+            eprintln!("rsh: trap: -P requires at least one signal name");
+            shell.last_status = 2;
+            return Ok(Value::Nil);
+        }
+        if args.is_empty() || print_mode || saw_dashdash {
+            print_trap_list(shell, None, false);
+        }
+        shell.last_status = 0;
+        return Ok(Value::Nil);
+    }
+
+    // `trap -p SIG...` / `trap -P SIG...`
+    if print_mode || print_action {
+        // bash: `-p` prints `trap -- 'cmd' SIG`, `-P` prints the action alone.
+        let ok = print_trap_list(shell, Some(rest), print_action);
+        shell.last_status = i32::from(!ok);
+        return Ok(Value::Nil);
+    }
+
+    // A single operand is a signal spec to reset, not an action. An unknown
+    // one is a usage error (bash: `trap bogus` -> status 2).
+    if rest.len() == 1 {
+        let spec = &rest[0];
+        if is_exit(spec) {
+            shell.exit_trap = None;
+            shell.last_status = 0;
+            return Ok(Value::Nil);
+        }
+        if traps::signal_number(spec).is_none() {
+            eprintln!("rsh: trap: usage: trap [-Plp] [[action] signal_spec ...]");
+            shell.last_status = 2;
+            return Ok(Value::Nil);
+        }
+        reset_trap(shell, spec);
+        shell.last_status = 0;
+        return Ok(Value::Nil);
+    }
+
+    // `trap - SIG...` resets the listed traps. A bare `trap -` is a usage error
+    // that leaves every trap untouched.
+    if rest[0] == "-" {
+        let specs = &rest[1..];
+        if specs.is_empty() {
+            eprintln!("rsh: trap: usage: trap [-Plp] [[action] signal_spec ...]");
+            shell.last_status = 2;
+            return Ok(Value::Nil);
+        }
+        for spec in specs {
+            if is_exit(spec) {
+                shell.exit_trap = None;
+                continue;
+            }
+            if !reset_trap(shell, spec) {
+                shell.last_status = 1;
+                return Ok(Value::Nil);
+            }
+        }
+        shell.last_status = 0;
+        return Ok(Value::Nil);
+    }
+
+    // `action sig...`
+    let cmd = &rest[0];
+    for spec in &rest[1..] {
+        if is_exit(spec) {
+            shell.exit_trap = Some(cmd.clone());
+            continue;
+        }
+        let Some(sig) = traps::signal_number(spec) else {
+            eprintln!("rsh: trap: {spec}: invalid signal specification");
+            shell.last_status = 1;
+            return Ok(Value::Nil);
+        };
+        if shell.inherited_ignored.contains(&sig) {
+            continue;
+        }
+        shell.signal_traps.insert(sig, cmd.clone());
+        if cmd.is_empty() {
+            // `trap '' SIG` ignores the signal completely.
+            traps::ignore_signal(sig);
+        } else {
+            traps::install_pending_handler(sig);
+        }
+    }
+    shell.last_status = 0;
     Ok(Value::Nil)
+}
+
+/// Reset one trap (`trap - SIG` / `trap SIG`). Reports the diagnostic and
+/// returns false when `spec` is not a signal.
+fn reset_trap(shell: &mut Shell, spec: &str) -> bool {
+    use crate::exec::traps;
+    let Some(sig) = traps::signal_number(spec) else {
+        eprintln!("rsh: trap: {spec}: invalid signal specification");
+        return false;
+    };
+    // POSIX: a signal ignored on entry cannot be reset by a non-interactive
+    // shell; bash silently keeps it ignored.
+    if shell.inherited_ignored.contains(&sig) {
+        return true;
+    }
+    shell.signal_traps.remove(&sig);
+    traps::reset_signal(sig);
+    true
+}
+
+/// Print traps in bash's `trap -- 'cmd' SIGNAME` form. With `specs` as `None`
+/// every trap is printed (EXIT first, then signals in signal-number order);
+/// with `Some`, only the named ones. `action_only` prints just the action text
+/// (bash's `trap -P`). Returns false when a named spec was not a signal, so
+/// the caller can set a non-zero status while still printing the good ones.
+fn print_trap_list(shell: &mut Shell, specs: Option<&[String]>, action_only: bool) -> bool {
+    use crate::exec::traps;
+    let is_exit = |s: &str| s == "0" || s.eq_ignore_ascii_case("EXIT");
+    let mut out = String::new();
+    let emit = |out: &mut String, cmd: &str, name: &str| {
+        if action_only {
+            out.push_str(cmd);
+            out.push('\n');
+        } else {
+            out.push_str(&format!("trap -- '{cmd}' {name}\n"));
+        }
+    };
+    let mut ok = true;
+    match specs {
+        None => {
+            if let Some(cmd) = &shell.exit_trap {
+                emit(&mut out, cmd, "EXIT");
+            }
+            // Signals ignored on entry are printed too, as bash does.
+            let mut entries: Vec<(i32, String)> = shell
+                .inherited_ignored
+                .iter()
+                .map(|sig| (*sig, String::new()))
+                .collect();
+            for (sig, cmd) in &shell.signal_traps {
+                if let Some(slot) = entries.iter_mut().find(|(n, _)| n == sig) {
+                    slot.1 = cmd.clone();
+                } else {
+                    entries.push((*sig, cmd.clone()));
+                }
+            }
+            entries.sort_by_key(|(sig, _)| *sig);
+            for (sig, cmd) in entries {
+                if let Some(name) = traps::signal_name(sig) {
+                    emit(&mut out, &cmd, &name);
+                }
+            }
+        }
+        Some(specs) => {
+            for spec in specs {
+                if is_exit(spec) {
+                    if let Some(cmd) = &shell.exit_trap {
+                        emit(&mut out, cmd, "EXIT");
+                    }
+                    continue;
+                }
+                let Some(sig) = traps::signal_number(spec) else {
+                    eprintln!("rsh: trap: {spec}: invalid signal specification");
+                    ok = false;
+                    continue;
+                };
+                let name = traps::signal_name(sig).unwrap_or_else(|| "?".to_string());
+                if shell.inherited_ignored.contains(&sig) {
+                    // bash reports a signal ignored on entry as `trap -- '' SIG`.
+                    emit(&mut out, "", &name);
+                } else if let Some(cmd) = shell.signal_traps.get(&sig) {
+                    emit(&mut out, cmd, &name);
+                }
+            }
+        }
+    }
+    shell.emit(&out);
+    ok
 }
 
 fn bi_loop_control(shell: &mut Shell, name: &str, args: &[String]) -> Result<Value, RshError> {

@@ -65,6 +65,24 @@ check noglob-plus-o 'set -o noglob; set +o noglob; echo "[$-]"' '[]' 0
 check noglob-question "cd '$WORK/globdir'; set -f; echo ?.txt" '?.txt' 0
 check noglob-command-still-runs 'set -f; echo hi' 'hi' 0
 
+# --- glob metacharacters produced by expansion ---
+check glob-from-var "cd '$WORK/globdir'; G='*.txt'; echo \$G" 'a.txt b.txt' 0
+check glob-from-var-quoted "cd '$WORK/globdir'; G='*.txt'; echo \"\$G\"" '*.txt' 0
+check glob-from-var-partial "cd '$WORK/globdir'; G='a*'; echo \$G" 'a.txt' 0
+check glob-from-cmdsubst "cd '$WORK/globdir'; echo \$(echo '*.txt')" 'a.txt b.txt' 0
+check glob-from-cmdsubst-quoted "cd '$WORK/globdir'; echo \"\$(echo '*.txt')\"" '*.txt' 0
+check glob-from-backtick "cd '$WORK/globdir'; echo \`echo '*.txt'\`" 'a.txt b.txt' 0
+check glob-from-var-noglob "cd '$WORK/globdir'; G='*.txt'; set -f; echo \$G" '*.txt' 0
+check glob-from-var-noglob-restored "cd '$WORK/globdir'; G='*.txt'; set -f; echo \$G; set +f; echo \$G" $'*.txt\na.txt b.txt' 0
+check glob-from-var-question "cd '$WORK/globdir'; G='?.txt'; echo \$G" 'a.txt b.txt' 0
+check glob-from-var-bracket "cd '$WORK/globdir'; G='[ab].txt'; echo \$G" 'a.txt b.txt' 0
+check glob-from-exported "cd '$WORK/globdir'; export G='*.txt'; echo \$G" 'a.txt b.txt' 0
+check glob-from-assign-append "cd '$WORK/globdir'; G='a'; G+='*'; echo \$G" 'a.txt' 0
+check glob-quoted-part-literal "cd '$WORK/globdir'; A=a; echo \$A'*.txt'" 'a*.txt' 0
+check glob-from-var-no-match "cd '$WORK/globdir'; G='*.none'; echo \$G" '*.none' 0
+check glob-from-var-escaped "cd '$WORK/globdir'; echo \\*.txt" '*.txt' 0
+check glob-from-positional "cd '$WORK/globdir'; set -- '*.txt'; echo \$1" 'a.txt b.txt' 0
+
 # --- set -C (noclobber) and `>|` ---
 check noclobber-ok "rm -f '$WORK/nc1'; set -C; echo new > '$WORK/nc1'; cat '$WORK/nc1'" 'new' 0
 check noclobber-refuses "rm -f '$WORK/nc2'; echo old > '$WORK/nc2'; set -C; echo new > '$WORK/nc2'; echo rc=\$?" 'rc=1' 0

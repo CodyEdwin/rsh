@@ -322,10 +322,11 @@ A statement that is not a keyword, assignment or expression is a command line:
 - `^cmd` forces the external binary even when a builtin has the same name
   (e.g. `^sort -r`)
 
-Remaining limitations: `case` fallthrough (`;&`/`;;&`), less common parameter
-expansions such as `${v^^}`/`${v,,}`/`${var@Q}`/`${!var}` (including on array
-elements), signal-trap dispatch (accepted as no-ops), and heredocs attached
-directly to a compound statement. In `[[ $x == $pattern ]]` the right-hand
+Remaining limitations: less common parameter expansions such as `${!var}`
+(including on array elements), heredocs attached directly to a compound
+statement, and signal traps that must fire *while* a long-running foreground
+builtin is still running (traps are delivered between statements and at the
+end of a program). In `[[ $x == $pattern ]]` the right-hand
 side is always treated as a glob pattern (quoting the pattern does not force a
 literal comparison). Unsupported forms report an error or an actionable hint
 suggesting `bash -c '...'` instead of being passed through literally.
@@ -460,8 +461,12 @@ POSIX-style builtins and options:
 - `eval CODE`, `. FILE [ARGS...]` / `source FILE [ARGS...]`,
   `read [-r] [-a ARRAY] VAR...`, `shift [N]`, `test -t FD`, the `:` no-op
   builtin and
-  `trap 'CMD' EXIT` (dispatched at exit of `-c`/scripts/stdin; signal traps
-  accepted as no-ops); `break`/`continue` also work as commands
+  `trap [-lpP] [[ACTION] SIG...]` for signal traps: `trap 'CMD' SIG` runs CMD
+  between statements (and at the end of a program) when SIG arrives,
+  `trap '' SIG` ignores the signal, `trap - SIG` resets it, `trap -p` prints
+  definitions in bash's `trap -- 'CMD' SIGNAME` form and `trap -l` lists
+  signals; signal specs accept numbers, bare names, `SIG`-prefixed names and
+  `SIGRTMIN`/`SIGRTMAX` spellings; `break`/`continue` also work as commands
   (`[ cond ] && break`) inside POSIX loops
 - `test`, `[` and `[[` for file, string and integer expressions, including
   `[[ str =~ regex ]]` with `BASH_REMATCH`
@@ -816,10 +821,13 @@ Intentional changes in 1.0:
   substitution, shell functions with `local`/`return`, and `[[ =~ ]]` regex,
   and (new in 1.6) indexed/associative arrays, `PIPESTATUS`, `LINENO`/
   `FUNCNAME`/`BASH_SOURCE`/`BASH_LINENO`/`$-`, `set -x`/`-f`/`-C`, `>|` and
-  `rsh --init-config` are supported natively (see Arrays, `PIPESTATUS`,
-  introspection and Shell options). A few rarer constructs (`;&`/`;;&`,
-  `${v^^}`, `${var@Q}`, signal-trap dispatch) remain unsupported; run them via
-  `bash -c '…'`.
+  `rsh --init-config`, and (new in 1.7) signal traps (`trap`/`trap -p`/
+  `trap -l`), `case` fallthrough `;&`/`;;&`, `${v^}`/`${v^^}`/`${v,,}`,
+  `${v@Q}`/`${v@U}`/`${v@L}`/`${v@u}`/`${v@E}`/`${v@A}`/`${v@P}`/`${v@a}`,
+  scalar `+=` and pathname expansion of globs that come from an expansion are
+  supported natively (see Arrays, `PIPESTATUS`, introspection, Shell options
+  and Signal traps). A few rarer constructs (`${!var}`, `${v@K}`) remain
+  unsupported; run them via `bash -c '…'`.
 - `Ctrl-Z` is fully supported for direct external pipelines and jobs, but not
   for a captured external command inside a mixed pipeline (an external command
   feeding a builtin filter such as `cat | where { ... }`); use `Ctrl-C` there.
@@ -833,9 +841,9 @@ Bash scripts are not interpreted by rsh; run them with `bash script.sh` or
 
 ## Non-goals for 1.0
 
-Full bash/POSIX syntax compatibility (`case` fallthrough, the long tail of
-parameter expansions, bash-only builtins, job-control extras, signal-trap
-dispatch, sourcing `.bashrc` directly), Windows-native support, plugin/package
+Full bash/POSIX syntax compatibility (the long tail of parameter
+expansions such as `${!var}`, bash-only builtins, job-control extras, sourcing
+`.bashrc` directly), Windows-native support, plugin/package
 management, an in-process bash-completion bridge, and terminal multiplexing. Linux is the target; the POSIX-oriented code may be
 portable to macOS later.
 

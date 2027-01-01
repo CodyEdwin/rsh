@@ -64,7 +64,9 @@ check loop-shift 'set -- a b c; for x in 1; do shift; done; echo "$@"' 'b c' 0
 check if-sets-var 'if false; then x=no; else x=yes; fi; echo $x' 'yes' 0
 check nested-same-var 'for i in 1 2; do for i in a b; do :; done; echo $i; done' $'b\nb' 0
 check while-cond-assign 'x=3; while [ $x -gt 0 ]; do x=$((x-1)); done; echo $x' '0' 0
-check compound-local-env 'export A=1; if true; then A=2; fi; sh -c "echo \$A"' '1' 0
+# bash: the export attribute survives the assignment, so the child sees the
+# updated value (rsh 1.6.0 and earlier kept the stale exported copy -> 1).
+check compound-local-env 'export A=1; if true; then A=2; fi; sh -c "echo \$A"' '2' 0
 # --- rsh language interop ---
 check lang-mixed 'let x = 2; if [ $x -eq 2 ]; then print("shell"); fi; print("lang")' $'shell\nlang' 0
 check lang-fn-in-cmdsub 'fn double(n) { n * 2 }; x=$(print(double(21))); echo $x' '42' 0

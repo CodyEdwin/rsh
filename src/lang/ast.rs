@@ -37,10 +37,14 @@ pub enum Stmt {
         expr: Expr,
         span: Span,
     },
-    /// Bash-style `NAME=value` assignment (no spaces around `=`): the value is
-    /// a shell word expanded like an argument but never word-split.
+    /// Bash-style `NAME=value` (or `NAME+=value`) assignment with no spaces
+    /// around the `=`: the value is a shell word expanded like an argument but
+    /// never word-split. `append` is true for `NAME+=value`, which appends to
+    /// the current value (bash string append, or array append when the name
+    /// already holds an array).
     ShellAssign {
         name: String,
+        append: bool,
         word: Word,
         span: Span,
     },
@@ -176,6 +180,21 @@ pub struct CaseArm {
     pub patterns: Vec<Word>,
     pub body: Program,
     pub span: Span,
+    /// How this arm ends: `;;` (stop), `;&` (run the next arm body without
+    /// testing its pattern) or `;;&` (keep testing later patterns).
+    pub terminator: CaseTerminator,
+}
+
+/// The terminator of a `case` arm (bash's `;;`, `;&` and `;;&`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaseTerminator {
+    /// `;;` (or the implicit end before `esac`): stop after this arm.
+    #[default]
+    Break,
+    /// `;&`: run the next arm's body without testing its pattern.
+    Fallthrough,
+    /// `;;&`: continue testing subsequent patterns.
+    Continue,
 }
 
 #[derive(Clone, Debug)]

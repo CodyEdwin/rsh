@@ -88,8 +88,11 @@ execution backend for ordinary commands.
   signal reset, `ChildTask` for programs/functions), `functions` (shell
   function call frames, positional restore, dynamic locals, return status,
   env export backup/restore), `capture` (fd-level stdout capture for command
-  substitution), `jobs` (job table, waits, `wait_foreground_detailed` for
-  pipefail, `tcsetpgrp`/termios, `jobs`/`fg`/`bg`/`wait`/`disown`).
+  substitution), `traps` (signal table + realtime names, async-signal-safe
+  pending bitmask, `SIG_IGN`/default dispositions, startup
+  `inherited_ignored` scan), `jobs` (job table, waits,
+  `wait_foreground_detailed` for pipefail, `tcsetpgrp`/termios,
+  `jobs`/`fg`/`bg`/`wait`/`disown`).
 - `src/prompt/` — `config` (`prompt` settings), `info` (git porcelain v2,
   battery), `render` (pure segment/theme rendering, indicators), `worker`
   (async facts, shared snapshot, repaint wakeup).
@@ -174,11 +177,26 @@ execution backend for ordinary commands.
   `parse_program_commands_at`/`posix::parse_compound_at`/`Parser::with_base`,
   and assignment statements anchor at the statement's end line (bash
   behaviour). Introspection frames push `main` only in script mode.
-- Errors must teach: unsupported bash constructs (`case` fallthrough,
-  `shopt`, deferred expansions such as `${v^^}`/`${var@Q}`, signal-trap
-  dispatch) return a message/hint pointing at the rsh equivalent or
-  `bash -c '...'`; never silently pass unexpanded `$(...)`/`${...}` text
-  through to commands.
+- Errors must teach: unsupported bash constructs (`shopt`, `${!var}`,
+  the long tail of `${v@X}` transformations) return a message/hint pointing
+  at the rsh equivalent or `bash -c '...'`; never silently pass unexpanded
+  `$(...)`/`${...}` text through to commands.
+- Traps live in `src/exec/traps.rs` (`Shell::signal_traps: BTreeMap<i32,
+  String>` plus `Shell::inherited_ignored`). A trapped signal only sets a
+  bit in an async-signal-safe `AtomicU64`; the action runs later at a safe
+  point — the top of `eval::exec_program`'s statement loop *and* after the
+  loop, so a signal arriving during the last statement still fires. A trap's
+  own status never replaces the interrupted command's, `$?` inside an `EXIT`
+  trap is the exit status, subshells keep the trap strings but reset caught
+  traps to default, and a signal ignored at startup is immutable (POSIX).
+  `SIGPIPE` is excluded from that scan because Rust's runtime sets `SIG_IGN`
+  on it before `main`.
+- `case` arms carry a `CaseTerminator` (`;;` break, `;&` fall through to the
+  next body untested, `;;&` keep testing later patterns); `;;&` must be
+  checked before `;;` when scanning for an arm boundary.
+- Parameter transforms (`${v^}`/`${v^^}`/`${v,}`/`${v,,}`,
+  `${v@Q|U|L|u|E|A|P|a}`) return the index just past the closing `}` — a
+  wrong index makes the expander rescan and loop forever.
 
 ## Release
 

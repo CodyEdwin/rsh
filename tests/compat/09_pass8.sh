@@ -91,7 +91,8 @@ check bash-function 'f() { echo hi; }; f' 'hi' 0
 check_fail bad-arith 'echo $((1/0))' 'division'
 check_fail bad-arith-open 'echo $((1+2'
 check_fail bad-arith-syntax 'echo $((1+))'
-check_fail bad-param-remove 'echo ${x^}'
+check param-transform 'x=abc; echo ${x^}' 'Abc' 0
+check_fail bad-param-transform 'echo ${x@Z}' 'unsupported'
 check bash-regex '[[ abc =~ b ]]; echo $?' '0' 0
 check_fail bad-fd 'echo hi 3> f' 'not supported'
 echo "PASS=$pass FAIL=$fail"

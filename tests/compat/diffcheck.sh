@@ -131,6 +131,37 @@ diff_case 'set -C; case $- in *C*) echo has-C;; *) echo no-C;; esac; set +C; cas
 diff_case 'echo a; echo b > /dev/null'
 diff_case 'set -f; case a* in "a*") echo literal;; esac'
 
+# --- 1.7: traps, case fallthrough, bash parameter transforms ---
+diff_case 'X=a; X+=b; echo $X'
+diff_case 'unset N; N+=v; echo $N'
+diff_case 'v=abc; echo "${v^^} ${v^}"'
+diff_case 'v=ABC; echo "${v,,} ${v,}"'
+diff_case 'v=abc; echo "${v^^[b]}"'
+diff_case 'v="a b"; echo "${v@Q}"'
+diff_case 'v="a b"; echo "${v@U} ${v@L} ${v@u}"'
+diff_case 'v=ab; echo "${v@A}"'
+diff_case "v='a\\tb'; echo \"\${v@E}\""
+diff_case 'case a in a) echo one;; b) echo two;; esac'
+diff_case 'case a in a) echo one;& b) echo two;; esac'
+diff_case 'case a in a) echo one;& z) echo two;; esac'
+diff_case 'case a in a) echo one;;& a*) echo two;; esac'
+diff_case 'case a in a) echo one;;& z*) echo two;; esac'
+diff_case 'case a in a) echo 1;& b) echo 2;& c) echo 3;; esac'
+diff_case 'case a in a) false;; esac; echo $?'
+diff_case 'case a in z) false;; esac; echo $?'
+diff_case "trap '' USR1; trap -p USR1"
+diff_case "trap 'echo hi' USR1; trap -p USR1"
+diff_case "trap 'echo x' USR1; trap 'echo y' USR1; trap -p USR1"
+diff_case "trap '' INT; trap -p INT"
+diff_case "trap 'echo hi' BOGUS; echo \$?"
+diff_case "trap -p BOGUS; echo \$?"
+diff_case 'false; trap -p USR1; echo $?'
+diff_case "trap 'echo bye' EXIT; echo main"
+diff_case "trap 'echo at=\$?' EXIT; exit 3"
+diff_case "trap 'echo hi' usr1; trap -p usr1"
+diff_case "trap 'echo hi' 10; trap -p 10"
+diff_case 'trap -l'
+
 # --- Malformed inputs: must fail quickly, never panic/hang ---
 bad=(
     'echo "unterminated'

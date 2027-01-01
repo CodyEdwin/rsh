@@ -24,7 +24,7 @@ pub(crate) enum ChildTask<'a> {
     /// Bash performs those in the child only, so the parent shell is
     /// unchanged (`V=1 | cat` leaves `$V` empty afterwards).
     Assign {
-        pairs: &'a [(String, String)],
+        pairs: &'a [crate::exec::AssignPair],
     },
 }
 
@@ -96,6 +96,16 @@ fn run_child(
     // Subshell state: fresh trap/exit/loop/output state, non-interactive.
     shell.interactive = false;
     shell.exit_trap = None;
+    // bash/POSIX: a subshell keeps the trap *strings* (so `trap -p` still
+    // reports them) but resets caught traps to their default disposition;
+    // ignored signals (`trap '' SIG`) stay ignored.
+    for (sig, cmd) in &shell.signal_traps {
+        if cmd.is_empty() {
+            crate::exec::traps::ignore_signal(*sig);
+        } else {
+            crate::exec::traps::reset_signal(*sig);
+        }
+    }
     shell.exit_requested = None;
     shell.loop_action = None;
     shell.return_requested = None;

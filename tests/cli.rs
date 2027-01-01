@@ -461,6 +461,20 @@ fn redirections_and_globs() {
     assert_eq!(stdout(&o), "*.txt\n");
     let o = run_c(glob_dir.path(), r#"printf "%s\n" *.nomatch"#);
     assert_eq!(stdout(&o), "*.nomatch\n");
+    // Glob metacharacters produced by an unquoted expansion also expand
+    // (bash: `G='*.txt'; echo $G` globs, `"$G"` does not).
+    let o = run_c(
+        glob_dir.path(),
+        r#"G='*.txt'; printf "1:%s\n" $G; printf "2:%s\n" "$G"; X='c.*'; printf "3:%s\n" $X; printf "4:%s\n" $(echo '*.md'); set -f; printf "5:%s\n" $G; set +f; printf "6:%s\n" $G"#,
+    );
+    assert_eq!(
+        stdout(&o),
+        "1:a.txt\n1:b.txt\n2:*.txt\n3:c.md\n4:c.md\n5:*.txt\n6:a.txt\n6:b.txt\n"
+    );
+    // A quoted part of the word keeps its metacharacters literal while the
+    // unquoted part still globs.
+    let o = run_c(glob_dir.path(), r#"A='a'; printf "%s\n" $A"*.txt""#);
+    assert_eq!(stdout(&o), "a*.txt\n");
 
     // Quoting, escapes, interpolation and command arguments.
     let o = run_c(
@@ -1144,9 +1158,10 @@ fn literal_braces_parameter_expansion_and_hints() {
     let o = run_c(dir.path(), "echo ${UNSET:?must be set}");
     assert!(!o.status.success());
     assert!(stderr(&o).contains("must be set"), "{}", stderr(&o));
-    let o = run_c(dir.path(), "echo ${x^}");
-    assert!(!o.status.success());
-    assert!(stderr(&o).contains("unsupported parameter expansion"));
+    // Case-modification transforms now work instead of erroring.
+    let o = run_c(dir.path(), "x=abc; echo ${x^}; echo ${x^^}; echo ${x@Q}");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "Abc\nABC\n'abc'\n");
 
     // ANSI-C quoting.
     let o = run_c(dir.path(), r#"echo $'a\nb\tc'"#);
@@ -1547,9 +1562,17 @@ fn case_parameter_expansions_and_exit_trap() {
     assert_eq!(stdout(&o), "yes\n");
     let o = run_c(dir.path(), "case x in x) echo hi;; esac > out; cat out");
     assert_eq!(stdout(&o), "hi\n");
-    let o = run_c(dir.path(), "case x in x) echo hi ;& y) echo no;; esac");
-    assert!(!o.status.success());
-    assert!(stderr(&o).contains("fallthrough"), "{}", stderr(&o));
+    // Bash fallthrough terminators: `;&` runs the next arm body without
+    // testing its pattern, `;;&` keeps testing later patterns.
+    let o = run_c(dir.path(), "case x in x) echo hi;& y) echo no;; esac");
+    assert_eq!(stdout(&o), "hi\nno\n");
+    let o = run_c(dir.path(), "case x in x) echo hi;;& y) echo no;; esac");
+    assert_eq!(stdout(&o), "hi\n");
+    let o = run_c(
+        dir.path(),
+        "case a in a) echo one;;& a*) echo two;; *) echo three;; esac",
+    );
+    assert_eq!(stdout(&o), "one\ntwo\n");
     let o = run_c(dir.path(), "case x in x) echo hi");
     assert!(!o.status.success());
     assert!(stderr(&o).contains("esac"), "{}", stderr(&o));
@@ -2166,6 +2189,69 @@ fn associative_arrays_with_spaces_and_iteration() {
 }
 
 #[test]
+fn scalar_append_assignment_matches_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    // Scalar `NAME+=value` appends instead of failing as an unknown command.
+    let o = run_c(
+        dir.path(),
+        "X=a; X+=b; echo \"[$X]\"; unset N; N+=5; echo \"[$N]\"; E=a; E+=b; echo \"[$E]\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[ab]\n[5]\n[ab]\n");
+    // The right-hand side is a shell word: spaces stay in one value, and the
+    // current value is visible while expanding it (`Q+="$Q"` doubles).
+    let o = run_c(
+        dir.path(),
+        "S=f; S+=' o'; echo \"[$S]\"; Q=q; Q+=\"$Q\"; echo \"[$Q]\"; W=a; W+=$'x\\ny'; echo \"[$W]\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[f o]\n[qq]\n[ax\ny]\n");
+    // Chain, pipeline and background stages assign in the shell (or child) the
+    // same way bash does.
+    let o = run_c(
+        dir.path(),
+        "X=a; X+=b && echo \"chain=$X\"; Y=a; Y+=b | cat; echo \"piped=[$Y]\"; Z=c; Z+=d & wait; echo \"bg=[$Z]\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "chain=ab\npiped=[a]\nbg=[c]\n");
+    // Array forms keep bash's semantics: a scalar RHS appends to element 0 of
+    // an indexed array and to key 0 of an associative array.
+    let o = run_c(
+        dir.path(),
+        "a=(x y); a+=W; echo \"${a[@]}\"; b=(p q); b[0]+=Z; echo \"${b[@]}\"; declare -A m; m[k]=v; m+=W; echo \"${m[k]}|${m[0]}\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "xW y\npZ q\nv|W\n");
+}
+
+#[test]
+fn export_attribute_survives_later_assignments() {
+    let dir = tempfile::tempdir().unwrap();
+    // bash: `export X; X=new` and reassigning an inherited exported variable
+    // both reach child processes.
+    let o = run_c(
+        dir.path(),
+        "X=a; export X; X=b; sh -c 'echo \"$X\"'; export E=1; E+=2; sh -c 'echo \"$E\"'",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "b\n12\n");
+    // `unset` drops the attribute, so a later plain assignment is not exported.
+    let o = run_c(
+        dir.path(),
+        "export Y=1; unset Y; Y=2; sh -c 'echo \"[${Y-unset}]\"'; echo \"[$Y]\"",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[unset]\n[2]\n");
+    // Assigning inside a compound body still updates the exported copy.
+    let o = run_c(
+        dir.path(),
+        "export A=1; if true; then A=2; fi; sh -c 'echo \"$A\"'",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "2\n");
+}
+
+#[test]
 fn pipestatus_tracks_pipeline_stages() {
     let dir = tempfile::tempdir().unwrap();
     let cases = [
@@ -2410,6 +2496,271 @@ fn bare_assignments_as_chain_pipeline_and_background_stages() {
         ("X=$(false); echo \"$?\"", "1\n"),
         ("A=$(exit 3) B=1; echo \"$?\"", "3\n"),
         ("A=1 B=$(exit 3); echo \"$?\"", "3\n"),
+    ];
+    for (code, expected) in cases {
+        let o = run_c(dir.path(), code);
+        assert_eq!(stdout(&o), expected, "code={code} err={}", stderr(&o));
+    }
+}
+
+#[test]
+fn signal_traps_match_bash_for_ignore_handler_reset_and_print() {
+    let dir = tempfile::tempdir().unwrap();
+    // Each `kill -SIGNAL $$` is delivered to the shell itself, so the trap
+    // table must survive the signal and run the action between statements.
+    let cases = [
+        // A handler runs when the signal arrives.
+        (
+            "trap 'echo caught' USR1; kill -USR1 $$; echo after",
+            "caught\nafter\n",
+        ),
+        // Number, bare name and SIG-prefixed name all resolve.
+        ("trap 'echo n' 10; kill -10 $$; echo after", "n\nafter\n"),
+        (
+            "trap 'echo lc' usr1; kill -USR1 $$; echo after",
+            "lc\nafter\n",
+        ),
+        (
+            "trap 'echo sfx' SIGUSR1; kill -USR1 $$; echo after",
+            "sfx\nafter\n",
+        ),
+        // `trap '' SIG` ignores it: the shell survives and nothing runs.
+        ("trap '' USR1; kill -USR1 $$; echo survived", "survived\n"),
+        // `trap - SIG` restores the default, so the next signal kills the
+        // shell (status 128+10 = 138).
+        (
+            "trap 'echo x' USR1; trap - USR1; kill -USR1 $$; echo never",
+            "",
+        ),
+    ];
+    for (code, expected) in cases {
+        let o = run_c(dir.path(), code);
+        assert_eq!(stdout(&o), expected, "code={code} err={}", stderr(&o));
+    }
+    let o = run_c(dir.path(), "trap 'echo x' USR1; trap - USR1; kill -USR1 $$");
+    // The shell is killed by the signal itself, so there is no exit code —
+    // `ExitStatus::code()` is `None` and the signal is SIGUSR1.
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        o.status.signal(),
+        Some(10),
+        "reset trap restores the default action"
+    );
+    // A shell killed by a signal reports `128 + signo` in its `$?` to a parent
+    // that reaps it (bash: 138 for SIGUSR1).
+    let script = dir.path().join("reset.sh");
+    std::fs::write(&script, "trap 'echo x' USR1; trap - USR1; kill -USR1 $$\n").unwrap();
+    let parent = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{} '{}'; echo rc=$?", bin(), script.display()))
+        .output()
+        .expect("run through sh");
+    assert_eq!(String::from_utf8_lossy(&parent.stdout), "rc=138\n");
+
+    // `trap` / `trap -p` print the current definitions in bash's form.
+    let o = run_c(dir.path(), "trap 'echo hi' USR1; trap -p USR1");
+    assert_eq!(stdout(&o), "trap -- 'echo hi' SIGUSR1\n");
+    let o = run_c(dir.path(), "trap '' INT; trap -p INT");
+    assert_eq!(stdout(&o), "trap -- '' SIGINT\n");
+    // Untrapped signals print nothing.
+    let o = run_c(dir.path(), "trap -p USR1");
+    assert_eq!(stdout(&o), "");
+    // `trap -p` lists EXIT first, then signals by number.
+    let o = run_c(
+        dir.path(),
+        "trap 'echo bye' EXIT; trap 'echo u' USR1; trap -p",
+    );
+    let text = stdout(&o);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "trap -- 'echo bye' EXIT");
+    assert!(
+        lines.contains(&"trap -- 'echo u' SIGUSR1"),
+        "missing SIGUSR1 line in {lines:?}"
+    );
+
+    // `trap -p SIG` names a single trap; `-P` prints just the action.
+    let o = run_c(dir.path(), "trap 'echo a' USR1; trap -P USR1");
+    assert_eq!(stdout(&o).trim_end(), "echo a");
+
+    // An invalid signal spec is a diagnostic plus a non-zero status.
+    let o = run_c(dir.path(), "trap 'echo hi' BOGUS; echo rc=$?");
+    assert_eq!(
+        stderr(&o).trim_end(),
+        "rsh: trap: BOGUS: invalid signal specification"
+    );
+    assert_eq!(stdout(&o), "rc=1\n");
+    // A single valid operand resets that trap instead of installing one.
+    let o = run_c(
+        dir.path(),
+        "trap 'echo a' USR1; trap USR1; trap -p USR1; echo rc=$?",
+    );
+    assert_eq!(stdout(&o), "rc=0\n");
+    // A single invalid operand is a usage error with status 2, no state change.
+    let o = run_c(dir.path(), "trap BOGUS; echo rc=$?");
+    assert_eq!(code(&o), 0);
+    assert_eq!(stdout(&o), "rc=2\n");
+    assert!(stderr(&o).contains("usage: trap"), "err={}", stderr(&o));
+    // `trap 'cmd'` with no signal and bare `trap -` are usage errors that do
+    // not disturb existing traps.
+    let o = run_c(dir.path(), "trap 'echo a' USR1; trap -; trap -p USR1");
+    assert_eq!(stdout(&o), "trap -- 'echo a' SIGUSR1\n");
+    assert!(stderr(&o).contains("usage: trap"), "err={}", stderr(&o));
+}
+
+#[test]
+fn trap_status_semantics_and_exit_trap() {
+    let dir = tempfile::tempdir().unwrap();
+    // `trap` reports 0 on success even after a failing command. Bare
+    // `trap -p` also lists signals that were ignored on entry (bash does the
+    // same), so only the rc line is asserted exactly.
+    let o = run_c(dir.path(), "false; trap -p; echo rc=$?");
+    assert_eq!(
+        stdout(&o).lines().last(),
+        Some("rc=0"),
+        "err={}",
+        stderr(&o)
+    );
+    let cases = [
+        ("false; trap 'echo x' USR1; echo rc=$?", "rc=0\n"),
+        // A trap's own status does not become the shell's status.
+        ("trap 'false' USR1; kill -USR1 $$; echo rc=$?", "rc=0\n"),
+        ("trap 'exit 5' USR1; kill -USR1 $$; echo never", ""),
+    ];
+    for (code, expected) in cases {
+        let o = run_c(dir.path(), code);
+        assert_eq!(stdout(&o), expected, "code={code} err={}", stderr(&o));
+    }
+    // `$?` inside an EXIT trap is the shell's exit status.
+    let o = run_c(dir.path(), "trap 'echo at-exit=$?' EXIT; exit 3");
+    assert_eq!(stdout(&o), "at-exit=3\n");
+    assert_eq!(code(&o), 3);
+    // The EXIT trap runs on normal script end too.
+    let o = run_c(dir.path(), "trap 'echo bye' EXIT; echo main");
+    assert_eq!(stdout(&o), "main\nbye\n");
+    // `exit N` inside the EXIT trap overrides the status.
+    let o = run_c(dir.path(), "trap 'echo bye; exit 7' EXIT; exit 3");
+    assert_eq!(stdout(&o), "bye\n");
+    assert_eq!(code(&o), 7);
+    // `trap - EXIT` removes it.
+    let o = run_c(dir.path(), "trap 'echo bye' EXIT; trap - EXIT; echo done");
+    assert_eq!(stdout(&o), "done\n");
+}
+
+#[test]
+fn trap_listing_and_inherited_ignores_match_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    // `trap -l` prints bash's signal table, realtime signals included.
+    let o = run_c(dir.path(), "trap -l");
+    let text = stdout(&o);
+    assert!(text.contains(" 1) SIGHUP"), "listing head: {text}");
+    assert!(text.contains("34) SIGRTMIN"), "listing rtmin: {text}");
+    assert!(text.contains("64) SIGRTMAX"), "listing rtmax: {text}");
+    // `trap -l` must not clear the trap table.
+    let o = run_c(
+        dir.path(),
+        "trap 'echo a' USR1; trap -l > /dev/null; trap -p USR1",
+    );
+    assert_eq!(stdout(&o), "trap -- 'echo a' SIGUSR1\n");
+
+    // Realtime signals resolve by name and print in bash's spelling.
+    let cases = [
+        (
+            "trap 'echo r' SIGRTMIN; trap -p SIGRTMIN",
+            "trap -- 'echo r' SIGRTMIN\n",
+        ),
+        (
+            "trap 'echo r' SIGRTMIN+2; trap -p SIGRTMIN+2",
+            "trap -- 'echo r' SIGRTMIN+2\n",
+        ),
+        (
+            "trap 'echo r' SIGRTMAX; trap -p SIGRTMAX",
+            "trap -- 'echo r' SIGRTMAX\n",
+        ),
+        (
+            "trap 'echo r' 40; trap -p 40",
+            "trap -- 'echo r' SIGRTMIN+6\n",
+        ),
+    ];
+    for (code, expected) in cases {
+        let o = run_c(dir.path(), code);
+        assert_eq!(stdout(&o), expected, "code={code} err={}", stderr(&o));
+    }
+
+    // A subshell keeps the trap *strings* but resets caught traps to their
+    // default disposition, so `trap -p` still reports them.
+    let o = run_c(dir.path(), "trap 'echo P' USR1; (trap -p USR1)");
+    assert_eq!(stdout(&o), "trap -- 'echo P' SIGUSR1\n");
+
+    // A signal that was ignored on entry to the shell cannot be trapped or
+    // reset, and `trap -p` reports it as `trap -- '' SIG`.
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "trap '' HUP; {} -c 'trap -p HUP; trap \"echo x\" HUP; trap - HUP; trap -p HUP'",
+            bin()
+        ))
+        .output()
+        .expect("run through sh");
+    let inherited = String::from_utf8_lossy(&child.stdout);
+    assert_eq!(
+        inherited.matches("trap -- '' SIGHUP").count(),
+        2,
+        "got {inherited:?}"
+    );
+}
+
+#[test]
+fn case_fallthrough_terminators_match_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    // `;;` stops, `;&` runs the next arm's body without testing its pattern,
+    // `;;&` keeps testing later patterns.
+    let cases = [
+        ("case a in a) echo one;; b) echo two;; esac", "one\n"),
+        ("case a in a) echo one;& b) echo two;; esac", "one\ntwo\n"),
+        ("case a in a) echo one;& z) echo two;; esac", "one\ntwo\n"),
+        ("case a in a) echo one;;& a*) echo two;; esac", "one\ntwo\n"),
+        ("case a in a) echo one;;& z*) echo two;; esac", "one\n"),
+        (
+            "case a in a) echo one;;& a*) echo two;; *) echo three;; esac",
+            "one\ntwo\n",
+        ),
+        // `;&` chains through several arms.
+        (
+            "case a in a) echo 1;& b) echo 2;& c) echo 3;; esac",
+            "1\n2\n3\n",
+        ),
+        // Status: a matching arm's body decides; no match is 0.
+        ("case a in a) false;; esac; echo st=$?", "st=1\n"),
+        ("case a in z) false;; esac; echo st=$?", "st=0\n"),
+        ("case a in a) false;& b) true;; esac; echo st=$?", "st=0\n"),
+        (
+            "case a in a) false;;& z) echo z;; esac; echo st=$?",
+            "st=1\n",
+        ),
+    ];
+    for (code, expected) in cases {
+        let o = run_c(dir.path(), code);
+        assert_eq!(stdout(&o), expected, "code={code} err={}", stderr(&o));
+    }
+}
+
+#[test]
+fn case_and_transform_parameter_expansions_match_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("v=abc; echo \"${v^^}\"", "ABC\n"),
+        ("v=ABC; echo \"${v,,}\"", "abc\n"),
+        ("v=abc; echo \"${v^}\"", "Abc\n"),
+        ("v=ABC; echo \"${v,}\"", "aBC\n"),
+        ("v=AbC; echo \"${v^^}\"", "ABC\n"),
+        ("echo \"[${u^^}]\"", "[]\n"),
+        ("v=abc; echo \"${v^^[b]}\"", "aBc\n"),
+        ("v=abc; echo \"${v^^[bc]}\"", "aBC\n"),
+        ("v=\"a b\"; echo \"${v@Q}\"", "'a b'\n"),
+        ("v=\"a b\"; echo \"${v@U}\"", "A B\n"),
+        ("v=\"A B\"; echo \"${v@L}\"", "a b\n"),
+        ("v=\"a b\"; echo \"${v@u}\"", "A b\n"),
+        ("v=ab; echo \"${v@A}\"", "v='ab'\n"),
     ];
     for (code, expected) in cases {
         let o = run_c(dir.path(), code);

@@ -83,6 +83,13 @@ pub struct Shell {
     pub shell_pid: u32,
     /// Command registered with `trap '...' EXIT` (run at noninteractive exit).
     pub exit_trap: Option<String>,
+    /// Signal traps: signal number -> command. An empty command string means
+    /// the signal is ignored (`trap '' SIG`, installed as `SIG_IGN`).
+    pub signal_traps: BTreeMap<i32, String>,
+    /// Signals that were already ignored when the shell started. POSIX: a
+    /// non-interactive shell can neither trap nor reset them, and `trap -p`
+    /// reports them as `trap -- '' SIGNAME` (same as bash).
+    pub inherited_ignored: Vec<i32>,
     /// True for a login interactive shell (`-l`/`--login` or leading `-` in
     /// argv[0]); enables the login-only profile/logout startup files.
     pub login: bool,
@@ -137,6 +144,11 @@ pub struct Shell {
     pub noglob: bool,
     /// `set -C` / `set -o noclobber`.
     pub noclobber: bool,
+    /// Names carrying the bash export attribute (`export NAME`, inherited
+    /// exported variables, and `export NAME=value`). Shell assignments to an
+    /// exported name are written through to the process environment so child
+    /// processes see the updated value, matching bash.
+    pub exported: std::collections::BTreeSet<String>,
 }
 
 impl Shell {
@@ -161,6 +173,8 @@ impl Shell {
             last_bg_pid: None,
             last_subst_status: None,
             exit_trap: None,
+            signal_traps: BTreeMap::new(),
+            inherited_ignored: crate::exec::traps::inherited_ignored(),
             shell_pid: std::process::id(),
             login: false,
             rc_loaded: false,
@@ -185,6 +199,12 @@ impl Shell {
             xtrace: false,
             noglob: false,
             noclobber: false,
+            // Every variable inherited from the process environment is
+            // exported by definition; track them so later assignments write
+            // through to the process env the way bash does.
+            exported: std::env::vars_os()
+                .filter_map(|(k, _)| k.into_string().ok())
+                .collect(),
         };
         builtins::install_native_functions(&mut shell);
         {
@@ -258,6 +278,8 @@ impl Shell {
         };
         let saved_exit = self.exit_requested.take();
         let saved_status = self.last_status;
+        // bash exposes the shell's exit status as `$?` inside the EXIT trap.
+        self.last_status = status;
         match crate::lang::parser::parse_program(&src) {
             Ok(program) => {
                 let env = self.env.clone();
@@ -273,6 +295,36 @@ impl Shell {
         self.exit_requested = saved_exit;
         self.last_status = saved_status;
         status
+    }
+
+    /// Run pending signal traps at a safe point (between statements). A trap
+    /// command runs like a bash trap: its status does not disturb the script's
+    /// status, and `exit` inside it is honoured.
+    pub fn run_pending_traps(&mut self, env: &EnvRef) {
+        for sig in crate::exec::traps::take_pending() {
+            // A trap removed while pending does nothing.
+            let Some(cmd) = self.signal_traps.get(&sig).cloned() else {
+                continue;
+            };
+            if cmd.is_empty() {
+                continue;
+            }
+            let saved_status = self.last_status;
+            match crate::lang::parser::parse_program(&cmd) {
+                Ok(program) => {
+                    if let Err(e) = self.run_program_result(&program, env) {
+                        eprintln!("rsh: trap: {}", e.message);
+                    }
+                }
+                Err(e) => eprintln!("rsh: trap: {}", e.message),
+            }
+            // bash: the trap's own exit status does not replace the status of
+            // the interrupted command.
+            self.last_status = saved_status;
+            if self.exit_requested.is_some() {
+                return;
+            }
+        }
     }
 
     /// Close process-substitution descriptors after a command/pipeline and
@@ -438,6 +490,31 @@ impl Shell {
     /// Assign through the lexical chain.
     pub fn set_var(&mut self, name: &str, value: Value) {
         self.env.borrow_mut().assign(name, value);
+    }
+
+    /// True when `name` carries the bash export attribute.
+    pub fn is_exported(&self, name: &str) -> bool {
+        self.exported.contains(name)
+    }
+
+    /// Bind `name` as a shell variable and, when it carries the export
+    /// attribute, write the new value through to the process environment so
+    /// child processes see it (bash behaviour for `export X; X=new` and for
+    /// reassigning an inherited exported variable).
+    pub fn assign_shell_var(&mut self, env: &EnvRef, name: &str, value: Value) {
+        let exported = self.exported.contains(name);
+        let text = value.to_text();
+        {
+            let mut scope = env.borrow_mut();
+            if scope.in_function_scope() {
+                scope.assign_shell(name, value);
+            } else {
+                scope.assign(name, value);
+            }
+        }
+        if exported {
+            crate::exec::functions::export_env_var(self, name, &text);
+        }
     }
 }
 
